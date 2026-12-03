@@ -31,6 +31,7 @@ pub enum Capability {
     FileDrop,
     SafeStorage,
     Notifications,
+    NativeMenus,
     WindowSizing,
     OpacityControl,
     Capture,
@@ -51,6 +52,7 @@ impl Capability {
             Self::FileDrop => "file_drop",
             Self::SafeStorage => "safe_storage",
             Self::Notifications => "notifications",
+            Self::NativeMenus => "native_menus",
             Self::WindowSizing => "window_sizing",
             Self::OpacityControl => "opacity_control",
             Self::Capture => "capture",
@@ -75,6 +77,7 @@ pub struct Capabilities {
     pub allow_child_file_drop: bool,
     pub allow_safe_storage: bool,
     pub allow_notifications: bool,
+    pub allow_native_menus: bool,
     pub allow_window_sizing: bool,
     pub allow_opacity_control: bool,
     pub allow_capture: bool,
@@ -100,6 +103,7 @@ impl Capabilities {
             allow_child_file_drop: false,
             allow_safe_storage: false,
             allow_notifications: false,
+            allow_native_menus: false,
             allow_window_sizing: false,
             allow_opacity_control: false,
             allow_capture: false,
@@ -128,6 +132,7 @@ impl Capabilities {
             allow_child_file_drop: false,
             allow_safe_storage: true,
             allow_notifications: true,
+            allow_native_menus: false,
             allow_window_sizing: true,
             allow_opacity_control: true,
             allow_capture: true,
@@ -198,6 +203,12 @@ impl Capabilities {
 
     pub fn with_window_sizing(mut self, allow: bool) -> Self {
         self.allow_window_sizing = allow;
+        self
+    }
+
+    /// Opt into app-defined native popup menus for this app and its attenuated children.
+    pub fn with_native_menus(mut self, allow: bool) -> Self {
+        self.allow_native_menus = allow;
         self
     }
 
@@ -283,6 +294,7 @@ impl Capabilities {
             allow_child_file_drop: false,
             allow_safe_storage: false,
             allow_notifications: self.allow_notifications,
+            allow_native_menus: self.allow_native_menus,
             allow_window_sizing: self.allow_window_sizing,
             allow_opacity_control: false,
             allow_capture: false,
@@ -305,6 +317,7 @@ impl Capabilities {
             Capability::FileDrop => self.allow_file_drop,
             Capability::SafeStorage => self.allow_safe_storage,
             Capability::Notifications => self.allow_notifications,
+            Capability::NativeMenus => self.allow_native_menus,
             Capability::WindowSizing => self.allow_window_sizing,
             Capability::OpacityControl => self.allow_opacity_control,
             Capability::Capture => self.allow_capture,
@@ -359,6 +372,7 @@ impl Capabilities {
             | "clipboard-write-image"
             | "clipboard-clear" => self.check(Capability::ClipboardWrite),
             "autostart-get" | "autostart-set" => self.check(Capability::Autostart),
+            "show-native-menu" => self.check(Capability::NativeMenus),
             "protocol-client-set" | "protocol-client-remove" => {
                 self.check(Capability::ProtocolClient)
             }
@@ -426,6 +440,24 @@ mod tests {
         let caps = Capabilities::restricted().with_app_command("save_note");
         assert!(caps.check_app_command("save_note").is_ok());
         assert!(caps.check_app_command("s").is_err());
+    }
+
+    #[test]
+    fn native_menus_require_explicit_opt_in() {
+        let base = Capabilities::standard_desktop();
+        assert_eq!(
+            base.check_window_command_name("show-native-menu"),
+            Err("native_menus")
+        );
+        let enabled = base.with_native_menus(true);
+        assert!(
+            enabled
+                .check_window_command_name("show-native-menu")
+                .is_ok()
+        );
+        let child = enabled.attenuate_for_child();
+        assert!(child.check_window_command_name("show-native-menu").is_ok());
+        assert!(!child.allow_file_dialogs);
     }
 
     #[test]

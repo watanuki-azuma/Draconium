@@ -50,6 +50,8 @@
 //! }
 //! ```
 
+mod native_menu;
+
 mod bridge;
 mod dn_protocol;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]

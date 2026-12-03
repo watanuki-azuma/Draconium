@@ -1667,6 +1667,31 @@ impl Delegate {
                     .unwrap_or(suggested);
                 return Ok(saved_name);
             }
+            WindowCommand::ShowNativeMenu => {
+                let menu = crate::native_menu::Request::parse(payload)?;
+                let scale = self.window.scale_factor();
+                let size = self.window.inner_size();
+                if size.width == 0 || size.height == 0 {
+                    return Ok("null".to_owned());
+                }
+                let x = (f64::from(menu.x) * scale)
+                    .round()
+                    .min(f64::from(size.width - 1)) as i32;
+                let y = (f64::from(menu.y) * scale)
+                    .round()
+                    .min(f64::from(size.height - 1)) as i32;
+                let selected = embedder_ui::show_app_popup_menu(
+                    hwnd,
+                    x,
+                    y,
+                    &menu.entries,
+                    self.non_interactive,
+                )?;
+                return Ok(selected
+                    .as_deref()
+                    .map(crate::json::json_string)
+                    .unwrap_or_else(|| "null".to_owned()));
+            }
             WindowCommand::DialogOpenFile => {
                 let extensions =
                     crate::json::json_get_string_array(payload, "extensions").unwrap_or_default();
@@ -2011,6 +2036,20 @@ impl Delegate {
                     String::from_utf8(plaintext)
                         .map_err(|_| "復号データが UTF-8 ではありません".to_owned())
                 })
+            }
+            WindowCommand::ShowNativeMenu => {
+                if payload.len() > crate::native_menu::MAX_PAYLOAD_BYTES {
+                    return Err("native menu payload exceeds the size limit".to_owned());
+                }
+                self.queue_async(
+                    PendingAsyncTask::Window {
+                        call_id,
+                        command,
+                        payload: payload.to_owned(),
+                        parse_json: true,
+                    },
+                    payload.len(),
+                )
             }
             other => {
                 let parse_json = matches!(

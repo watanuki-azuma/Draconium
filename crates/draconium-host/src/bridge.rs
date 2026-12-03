@@ -270,6 +270,8 @@ pub enum WindowCommand {
     SessionListSiteData,
     /// Clear site data (`SiteDataManager::clear_site_data`).
     SessionClearSiteData,
+    /// Show an app-defined native popup menu.
+    ShowNativeMenu,
     /// Clear all or session-only cookies (`SiteDataManager::clear_cookies`).
     SessionClearCookies,
     /// Clear Servo's network cache (`NetworkManager::clear_cache`).
@@ -320,6 +322,7 @@ impl WindowCommand {
             Self::ExportPdf => "export-pdf",
             Self::SaveDownload => "save-download",
             Self::DialogOpenFile => "dialog-open-file",
+            Self::ShowNativeMenu => "show-native-menu",
             Self::DialogSelectFolder => "dialog-select-folder",
             Self::DialogSaveFile => "dialog-save-file",
             Self::FileReadText => "file-read-text",
@@ -526,6 +529,7 @@ fn parse_window_command_name(name: &str) -> Option<WindowCommand> {
         "save-download" => Some(WindowCommand::SaveDownload),
         "dialog-open-file" => Some(WindowCommand::DialogOpenFile),
         "dialog-select-folder" => Some(WindowCommand::DialogSelectFolder),
+        "show-native-menu" => Some(WindowCommand::ShowNativeMenu),
         "dialog-save-file" => Some(WindowCommand::DialogSaveFile),
         "file-read-text" => Some(WindowCommand::FileReadText),
         "file-read-base64" => Some(WindowCommand::FileReadBase64),
@@ -1615,6 +1619,55 @@ pub const PRELOAD_SCRIPT: &str = r#"
     decryptAsync(ciphertextBase64) { return callHostWindowAsync("safe-storage-decrypt", ciphertextBase64 == null ? "" : String(ciphertextBase64), false); },
   });
 
+  const menuApi = Object.freeze({
+    popup(items, position) {
+      try {
+        const x = position?.x;
+        const y = position?.y;
+        if (!Number.isInteger(x) || !Number.isInteger(y) ||
+            x < 0 || y < 0 || x > 1000000 || y > 1000000) {
+          throw new Error("Invalid native menu position");
+        }
+        const rows = [x + "\t" + y];
+        const flag = (v) => v ? "1" : "0";
+        function add(list, depth) {
+          if (!Array.isArray(list) || !list.length || list.length > 64 || depth > 3) {
+            throw new Error("Invalid native menu structure");
+          }
+          for (const item of list) {
+            if (rows.length > 64 || !item || typeof item !== "object") {
+              throw new Error("Invalid native menu entry");
+            }
+            if (item.type === "separator") {
+              rows.push(depth + "\ts");
+              continue;
+            }
+            const label = item.label;
+            if (typeof label !== "string" || label.length > 256 ||
+                !label.trim() || /[\u0000-\u001f\u007f-\u009f]/.test(label)) {
+              throw new Error("Invalid native menu label");
+            }
+            const enabled = flag(item.enabled !== false);
+            if (item.submenu !== undefined) {
+              rows.push([depth, "m", enabled, label].join("\t"));
+              add(item.submenu, depth + 1);
+              continue;
+            }
+            const id = item.id;
+            if (typeof id !== "string" || !/^[A-Za-z0-9_.-]{1,64}$/.test(id)) {
+              throw new Error("Invalid native menu item id");
+            }
+            rows.push([depth, "i", id, enabled, flag(item.checked === true), label].join("\t"));
+          }
+        }
+        add(items, 0);
+        return callHostWindowAsync("show-native-menu", rows.join("\n"), true);
+      } catch (error) {
+        return Promise.resolve({ ok: false, error: String(error.message || error) });
+      }
+    },
+  });
+
   const clipboardApi = Object.freeze({
     readText() { return callHostWindow("clipboard-read-text", ""); },
     readTextAsync() { return callHostWindowAsync("clipboard-read-text", "", false); },
@@ -1678,6 +1731,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
     __installed: true,
     invoke: callApp,
     invokeAsync: callAppAsync,
+    menu: menuApi,
     on(event, fn) {
       if (typeof fn !== "function") return;
       if (!listeners.has(event)) listeners.set(event, new Set());
