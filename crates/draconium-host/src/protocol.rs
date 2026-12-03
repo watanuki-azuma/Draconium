@@ -43,9 +43,6 @@ const MAX_DISK_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 /// opaque origins and `content-security-policy` never matches `'self'` across
 /// two opaque origins, `dn://app` is listed explicitly alongside `'self'`, and
 /// `blob:` is permitted in `connect-src` for `<a download href="blob:...">`.
-/// Popover polyfill styles are registered at `Origin::User` via
-/// `UserStyleSheet`, so author `style-src` remains strict without
-/// `'unsafe-inline'`.
 pub const DEFAULT_CSP: &str = "default-src 'self' dn://app; script-src 'self' dn://app; style-src 'self' dn://app; img-src 'self' dn://app data: blob:; font-src 'self' dn://app data:; connect-src 'self' dn://app blob:; object-src 'none'; base-uri 'self' dn://app; frame-ancestors 'none'; form-action 'self' dn://app";
 
 /// Build the `Content-Security-Policy` header string for `dn://app/` HTML

@@ -92,7 +92,7 @@ if (-not [string]::IsNullOrWhiteSpace($GStreamerDir)) {
         throw "No GStreamer core runtime DLL found under $gstRoot (expected gstreamer-1.0*.dll or libgstreamer-1.0*.dll)"
     }
 
-    # Servo 0.8.0 has 35 common plugins plus gstwasapi on Windows: 36 DLLs total.
+    # Servo 0.9.0 has 35 common plugins plus gstwasapi on Windows: 36 DLLs total.
     $requiredPlugins = @(
         'gstcoreelements.dll', 'gstnice.dll', 'gstapp.dll', 'gstaudioconvert.dll',
         'gstaudioresample.dll', 'gstgio.dll', 'gstogg.dll', 'gstopengl.dll',
@@ -129,7 +129,7 @@ if (-not [string]::IsNullOrWhiteSpace($GStreamerDir)) {
 
     if ($missingPlugins.Count -gt 0) {
         $missingList = $missingPlugins -join ', '
-        Write-Warning "Missing Servo 0.8.0 GStreamer plugin DLLs ($($missingPlugins.Count)/$($requiredPlugins.Count)): $missingList"
+        Write-Warning "Missing Servo 0.9.0 GStreamer plugin DLLs ($($missingPlugins.Count)/$($requiredPlugins.Count)): $missingList"
         if (-not $AllowIncompleteGStreamer) {
             throw 'GStreamer packaging is incomplete. Install the missing plugins or pass -AllowIncompleteGStreamer to continue.'
         }

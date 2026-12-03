@@ -1,6 +1,6 @@
 # Draconium Host API Specification (`draconium-host`)
 
-Draconium's host layer lives in the standalone library crate [`crates/draconium-host`](../crates/draconium-host/Cargo.toml) ([`src/lib.rs`](../crates/draconium-host/src/lib.rs) / [`src/host.rs`](../crates/draconium-host/src/host.rs)), enabling external Rust projects to embed **Servo 0.8.0** as a desktop WebView host via `Cargo.toml`.
+Draconium's host layer lives in the standalone library crate [`crates/draconium-host`](../crates/draconium-host/Cargo.toml) ([`src/lib.rs`](../crates/draconium-host/src/lib.rs) / [`src/host.rs`](../crates/draconium-host/src/host.rs)), enabling external Rust projects to embed **Servo 0.9.0** as a desktop WebView host via `Cargo.toml`.
 
 See [`crates/draconium-host/examples/hello.rs`](../crates/draconium-host/examples/hello.rs) for a complete minimal standalone example.
 
@@ -12,11 +12,13 @@ See [`crates/draconium-host/examples/hello.rs`](../crates/draconium-host/example
 [dependencies]
 draconium-host = { path = "../Draconium/crates/draconium-host" }
 
-[patch.crates-io]
+[patch."https://github.com/servo/servo"]
 servo-paint = { path = "../Draconium/probes/servo/vendor/servo-paint" }
 ```
 
-Native GStreamer media is opt-in: add `features = ["media-gstreamer"]` to the `draconium-host` dependency to select Servo 0.8.0's GStreamer backend. Build and runtime prerequisites are documented in [Optional Native Media (`media-gstreamer`)](media-gstreamer.md).
+Draconium pins the 0.9.0 source on Servo’s `release/v0.9` branch while the crates.io release is pending. Cargo can print a diagnostic for a deliberately invalid manifest under Servo’s `python/tidy/tests` while resolving the Git dependency. Apply the paint patch in the consuming Cargo workspace to include Draconium’s wheel scrolling behavior.
+
+Native GStreamer media is opt-in: add `features = ["media-gstreamer"]` to the `draconium-host` dependency to select Servo 0.9.0's GStreamer backend. Build and runtime prerequisites are documented in [Optional Native Media (`media-gstreamer`)](media-gstreamer.md).
 
 ---
 
@@ -33,7 +35,7 @@ Native GStreamer media is opt-in: add `features = ["media-gstreamer"]` to the `d
 | `EmbeddedAsset` | `{ path: &'static str, bytes: &'static [u8] }` entry supplied via `HostConfig::with_embedded_assets(...)` for single-binary `dn://app/` fallback. |
 | `resolve_ui_path_from(base_dir, exe_rel, manifest_rel)` | Resolves UI files relative to the executable first (portable distributions), then current working directory, then `base_dir` (typically `Path::new(env!("CARGO_MANIFEST_DIR"))`). |
 | `try_resolve_app_url_from(...)` | Resolves a loopback `--dev-url`, a `dn://app/<file>` URL with compiled-in fallback, or a local `file://` URL and optional `asset_root`. Invalid inputs return an error. Existing callers can continue using `resolve_app_url_from(...)`, which panics on invalid input. |
-| `run(config, handler, self_test)` | Validates configuration (including loopback enforcement on `devtools_addr`) and starts the winit event loop and embedded Servo 0.8.0 runtime. |
+| `run(config, handler, self_test)` | Validates configuration (including loopback enforcement on `devtools_addr`) and starts the winit event loop and embedded Servo 0.9.0 runtime. |
 | `platform::*` | Runtime capability introspection (`PlatformCapabilities`, `platform_capabilities`) and validation/parsing helpers (`parse_hotkey`, `opacity_to_alpha`, `validate_custom_uri_scheme`, `validate_devtools_addr`). See [docs/cross-platform.md](cross-platform.md). |
 | Window geometry types | `LogicalSize`, `LogicalPosition`, `Presentation`, `SavedWindowState`, `DEFAULT_WINDOW_SIZE`, `CHIPS_SIZE`, `FLYOUT_SIZE`. |
 
@@ -141,7 +143,7 @@ pub trait HostHandler {
 All privileged operations are gated by [`crates/draconium-host/src/policy.rs`](../crates/draconium-host/src/policy.rs), OS CSPRNG-backed 128-bit per-launch session-token authentication, and initial-origin binding:
 
 - **Origin-bound capabilities & preload**: `window.Draconium` preload injection (`bridge::render_preload_script_for_origin`) and navigation checks bind each WebView (primary and child) strictly to its own launch origin (`dn://app/`, the configured loopback `--dev-url`, or canonicalized filesystem paths under the initial `file://` directory). Non-origin URLs such as `about:blank` receive neither a preload bridge nor bridge IPC access.
-- **`window.prompt()` bridge semantics**: Draconium intercepts all `window.prompt()` calls in hosted WebViews (standard browser text prompts are not used). The per-launch session token (`dn-tok:<nonce>:`) authenticates `dn-window:*`, `dn-window-async:*`, and `dn-app-async:*` calls from the frozen preload, while synchronous `Draconium.invoke` app commands are further constrained to `Capabilities.allowed_app_commands`. Note that Servo 0.8.0's `PromptDialog` does not carry per-frame sender URLs and `WebView::url()` updates asynchronously from history, so cross-origin/subframe isolation relies on strict `request_navigation` origin confinement plus top-frame origin-guarded preload injection.
+- **`window.prompt()` bridge semantics**: Draconium intercepts all `window.prompt()` calls in hosted WebViews (standard browser text prompts are not used). The per-launch session token (`dn-tok:<nonce>:`) authenticates `dn-window:*`, `dn-window-async:*`, and `dn-app-async:*` calls from the frozen preload, while synchronous `Draconium.invoke` app commands are further constrained to `Capabilities.allowed_app_commands`. Note that Servo 0.9.0's `PromptDialog` does not carry per-frame sender URLs and `WebView::url()` updates asynchronously from history, so cross-origin/subframe isolation relies on strict `request_navigation` origin confinement plus top-frame origin-guarded preload injection.
 - **File access tokens**. `Draconium.files.readText*` and `readBase64*` accept OS-issued `dnfile-<rand64>-<id>` tokens when either file drop or file dialogs are enabled. Each batch holds at most 64 live tokens. A picker selection over this limit returns an error. A drop returns the first 64 files and the count of additional files.
 - **Child window attenuation and close behavior**. Secondary windows created via `window.open` or the `openChild` methods receive their own `UserContentManager`, async reply routing, and capabilities. Up to four children can open at once. The `openChild` methods accept `dn://app/`, `about:blank`, the configured dev origin, and canonically contained same-directory `file://` URLs. Children have restricted capabilities by default. Apps that enable file drop in the parent can use `Capabilities::with_child_file_drop(true)` to accept explicitly dropped files in children. Closing a child by the OS or the bridge closes it immediately. Reloading either window evaluates its own before-close hook.
 - **Navigation & permissions**: `request_navigation` confines each WebView (including subframes) strictly to its own initial origin (blocking cross-origin switches such as `dn://app/` -> `file://` or `about:blank`, UNC paths, and symlinks/junctions escaping a `file://` app directory). `request_permission` denies all requests by default.
@@ -203,4 +205,4 @@ Apps configured with `WindowConfig::custom_chrome(width, height)` (such as [`wor
 3. Wire window controls to `minimize()`, `toggleMaximize()`, `isMaximized()`, and `close()`.
 4. Initialize custom chrome with `isFullscreen()` and update it on `fullscreen-changed`. `F11` toggles borderless fullscreen in interactive main and child windows when `WindowSizing` is enabled. Style `.window-shell.is-fullscreen` with square corners and no outer border, as for maximized windows.
 5. Style `html, body { background: transparent; }` with a rounded inner `.window-shell` container that switches to square corners when maximized.
-6. For inline `<svg>` icons inside Servo 0.8.0 (`resvg`), prefer explicit color attributes over `currentColor` when switching between light and dark themes.
+6. For inline `<svg>` icons inside Servo 0.9.0 (`resvg`), prefer explicit color attributes over `currentColor` when switching between light and dark themes.

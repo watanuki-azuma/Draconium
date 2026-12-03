@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 //! Host handler for Draconium Folio (`--workspace`), a local-first Markdown
-//! and knowledge workspace demonstrating Draconium's Servo 0.8.0 host API.
+//! and knowledge workspace demonstrating Draconium's Servo 0.9.0 host API.
 //!
 //! All notes are stored as standard UTF-8 `.md` files inside the workspace
 //! directory with optional lightweight frontmatter (`title`, `tags`). This
@@ -41,7 +41,7 @@ title: Welcome to Draconium Folio\n\
 tags: guide, markdown, desktop\n\
 ---\n\n\
 # Welcome to Draconium Folio\n\n\
-Folio is a local-first Markdown workspace running on **Draconium** — a lightweight Rust desktop host powered by **Servo 0.8.0**, with zero Chromium or OS WebView dependencies.\n\n\
+Folio is a local-first Markdown workspace running on **Draconium** — a lightweight Rust desktop host powered by **Servo 0.9.0**, with zero Chromium or OS WebView dependencies.\n\n\
 ## What you can try right here\n\n\
 - **Live split writing**: Switch between *Write*, *Split*, and *Preview* modes from the titlebar.\n\
 - **Drag and drop**: Drop any `.md` or `.txt` file from your file manager onto this window to import it as a local note.\n\
@@ -63,7 +63,7 @@ title: Host Architecture Overview\n\
 tags: architecture, servo, security\n\
 ---\n\n\
 # Host Architecture Overview\n\n\
-Draconium keeps application state and OS access inside a small Rust process while delegating layout, styling, and scripting to embedded Servo 0.8.0.\n\n\
+Draconium keeps application state and OS access inside a small Rust process while delegating layout, styling, and scripting to embedded Servo 0.9.0.\n\n\
 ## Security Boundaries\n\n\
 | Layer | Mechanism | Purpose |\n\
 | --- | --- | --- |\n\

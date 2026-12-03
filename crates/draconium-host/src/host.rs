@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-// Reusable Servo 0.8.0 desktop WebView host (public API stabilized in Milestone D).
+// Reusable Servo desktop WebView host (public API stabilized in Milestone D).
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -2339,6 +2339,19 @@ impl WebViewDelegate for Delegate {
                     picker.dismiss();
                     return;
                 }
+                if picker.select_directory() {
+                    if let Some(path) = embedder_ui::show_select_folder_dialog(
+                        hwnd,
+                        "Select folder",
+                        self.non_interactive,
+                    ) {
+                        picker.select(&[path]);
+                        picker.submit();
+                    } else {
+                        picker.dismiss();
+                    }
+                    return;
+                }
                 let extensions: Vec<String> = picker
                     .filter_patterns()
                     .iter()
@@ -2378,6 +2391,7 @@ impl WebViewDelegate for Delegate {
                 }
                 picker.submit();
             }
+            EmbedderControl::Tooltip(_) => {}
         }
     }
 
@@ -2781,10 +2795,6 @@ fn spawn_child_window(
 
     let child_file_dir = bridge::resolve_initial_file_dir(child_initial_url.as_str());
     let child_ucm = Rc::new(UserContentManager::new(&state.servo));
-    child_ucm.add_stylesheet(Rc::new(UserStyleSheet::new(
-        bridge::POPOVER_POLYFILL_CSS.to_owned(),
-        Url::parse("dn://app/dn-popover-polyfill.css").expect("valid static stylesheet URL"),
-    )));
     child_ucm.add_script(Rc::new(UserScript::new(
         bridge::render_preload_script_for_origin(
             &state.delegate.session_token,
@@ -3081,8 +3091,7 @@ impl ApplicationHandler<HostEvent> for App {
         }));
         servo.setup_logging();
 
-        // Preload bridge + UserStyleSheet (Milestone B + Stage 1 CSP-clean popover shim):
-        // every page gets a frozen `window.Draconium` bound to this launch's session token.
+        // Bind each eligible page's frozen `window.Draconium` to this launch's session token.
         let session_token = match bridge::generate_session_token() {
             Ok(token) => token,
             Err(err) => {
@@ -3092,10 +3101,6 @@ impl ApplicationHandler<HostEvent> for App {
             }
         };
         let user_content_manager = Rc::new(UserContentManager::new(&servo));
-        user_content_manager.add_stylesheet(Rc::new(UserStyleSheet::new(
-            bridge::POPOVER_POLYFILL_CSS.to_owned(),
-            Url::parse("dn://app/dn-popover-polyfill.css").expect("valid static stylesheet URL"),
-        )));
         if transparent_mode {
             user_content_manager.add_stylesheet(Rc::new(UserStyleSheet::new(
                 "html, body { background: transparent !important; background-image: none !important; }"
@@ -3781,6 +3786,7 @@ impl ApplicationHandler<HostEvent> for App {
                             .notify_input_event(InputEvent::Wheel(WheelEvent::new(
                                 WheelDelta { x, y, z: 0.0, mode },
                                 child.mouse_position.into(),
+                                input::keyboard_modifiers(child.modifiers),
                             )));
                     }
                     WindowEvent::ModifiersChanged(modifiers) => {
@@ -3974,6 +3980,7 @@ impl ApplicationHandler<HostEvent> for App {
                 webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
                     WheelDelta { x, y, z: 0.0, mode },
                     state.mouse_position.into(),
+                    input::keyboard_modifiers(state.modifiers),
                 )));
             }
             WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
@@ -4278,6 +4285,7 @@ impl SelfTestRunner {
                     mode: WheelMode::DeltaLine,
                 },
                 point.into(),
+                servo::Modifiers::empty(),
             )));
         state.servo.spin_event_loop();
     }
@@ -4427,9 +4435,9 @@ impl SelfTestRunner {
                         const pop = document.getElementById('export-popover'); \
                         if (!pop) { return 'BAD:export-popover missing'; } \
                         pop.showPopover(); \
-                        const popOpened = pop.classList.contains('dn-popover-open') || pop.matches(':popover-open'); \
+                        const popOpened = pop.matches(':popover-open') && getComputedStyle(pop).display !== 'none'; \
                         pop.hidePopover(); \
-                        if (!popOpened) { return 'BAD:popover shim failed'; } \
+                        if (!popOpened || pop.matches(':popover-open')) { return 'BAD:native popover failed'; } \
                         const noteItems = document.querySelectorAll('#note-list .note-item').length; \
                         if (noteItems < 3) { return 'BAD:expected 3 seeded notes, got ' + noteItems; } \
                         const area = document.getElementById('editor-textarea'); \

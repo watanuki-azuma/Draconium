@@ -9,11 +9,7 @@
 //! `dn-tok:<nonce>:dn-window-async:<id>:<cmd>`).
 //!
 //! Beyond the IPC bridge, [`PRELOAD_SCRIPT`] also injects lightweight shims
-//! for web/Electron capabilities missing in Servo 0.8.0:
-//! - HTML Popover API (`[popover]`, `showPopover`/`hidePopover`/`togglePopover`,
-//!   `popovertarget`, light-dismiss), paired with [`POPOVER_POLYFILL_CSS`]
-//!   injected at `Origin::User` via `UserStyleSheet` so strict `style-src 'self'`
-//!   Content-Security-Policy is preserved
+//! for web/Electron capabilities used by desktop apps:
 //! - Declarative `-webkit-app-region: drag` / `[data-dn-drag]` window drag
 //! - `<a download>` interception for `data:` / `blob:` URLs → native Save dialog
 //! - `window.print()` fallback → raster PDF export dialog
@@ -33,11 +29,6 @@ pub const APP_ASYNC_PREFIX: &str = "dn-app-async:";
 pub const TOKEN_COMMAND_PREFIX: &str = "dn-tok:";
 /// Placeholder inside [`PRELOAD_SCRIPT`] replaced by [`render_preload_script`].
 const TOKEN_PLACEHOLDER: &str = "__DN_SESSION_TOKEN__";
-
-/// User-origin stylesheet registered via `UserContentManager::add_stylesheet`
-/// to support the HTML Popover API polyfill without requiring `'unsafe-inline'`
-/// in author `style-src` Content-Security-Policy.
-pub const POPOVER_POLYFILL_CSS: &str = "[popover]:not(.dn-popover-open){display:none !important;}[popover].dn-popover-open{position:fixed;z-index:2147483647;}";
 
 /// Validated loopback development server origin (`--dev-url http://127.0.0.1:5173`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1663,7 +1654,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
     enumerable: true,
   });
 
-  // Fallback for window.print() (unsupported in Servo 0.8.0) -> raster PDF export dialog.
+  // Fallback for window.print() -> raster PDF export dialog.
   try {
     window.print = () => {
       const title = (typeof document !== "undefined" && document.title) ? document.title : "page";
@@ -1671,100 +1662,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
     };
   } catch (_) {}
 
-  // --- Engine-gap shim 1: HTML Popover API polyfill (missing in Servo 0.8.0) ---
-  // Note: Popover CSS rules are injected at Origin::User via UserStyleSheet
-  // (POPOVER_POLYFILL_CSS) so strict author `style-src 'self'` CSP is preserved.
-  if (typeof HTMLElement !== "undefined" && !("popover" in HTMLElement.prototype)) {
-    const openAuto = [];
-    const normalizeMode = (el) => {
-      if (!el.hasAttribute("popover")) return null;
-      const raw = (el.getAttribute("popover") || "").toLowerCase();
-      return raw === "manual" ? "manual" : "auto";
-    };
-    const emitToggle = (el, type, oldState, newState, cancelable) => {
-      const ev = new Event(type, { bubbles: false, cancelable });
-      try {
-        Object.defineProperty(ev, "oldState", { value: oldState });
-        Object.defineProperty(ev, "newState", { value: newState });
-      } catch (_) {}
-      return el.dispatchEvent(ev);
-    };
-    const hideOne = (el) => {
-      if (!el.classList.contains("dn-popover-open")) return;
-      emitToggle(el, "beforetoggle", "open", "closed", false);
-      el.classList.remove("dn-popover-open");
-      const idx = openAuto.indexOf(el);
-      if (idx >= 0) openAuto.splice(idx, 1);
-      emitToggle(el, "toggle", "open", "closed", false);
-    };
-    const hideAutoExceptAncestors = (target) => {
-      for (let i = openAuto.length - 1; i >= 0; i--) {
-        const pop = openAuto[i];
-        if (target && (pop === target || pop.contains(target))) continue;
-        hideOne(pop);
-      }
-    };
-    Object.defineProperty(HTMLElement.prototype, "popover", {
-      configurable: true,
-      get() { return normalizeMode(this); },
-      set(val) {
-        if (val == null) this.removeAttribute("popover");
-        else this.setAttribute("popover", String(val));
-      },
-    });
-    HTMLElement.prototype.showPopover = function showPopover() {
-      const mode = normalizeMode(this);
-      if (!mode) throw new DOMException("Element does not have a popover attribute", "NotSupportedError");
-      if (this.classList.contains("dn-popover-open")) return;
-      if (!emitToggle(this, "beforetoggle", "closed", "open", true)) return;
-      if (mode === "auto") {
-        hideAutoExceptAncestors(this);
-        openAuto.push(this);
-      }
-      this.classList.add("dn-popover-open");
-      emitToggle(this, "toggle", "closed", "open", false);
-    };
-    HTMLElement.prototype.hidePopover = function hidePopover() {
-      const mode = normalizeMode(this);
-      if (!mode) throw new DOMException("Element does not have a popover attribute", "NotSupportedError");
-      hideOne(this);
-    };
-    HTMLElement.prototype.togglePopover = function togglePopover(force) {
-      const isOpen = this.classList.contains("dn-popover-open");
-      const wantOpen = force === undefined ? !isOpen : Boolean(force);
-      if (wantOpen) {
-        this.showPopover();
-        return this.classList.contains("dn-popover-open");
-      }
-      this.hidePopover();
-      return false;
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("click", (event) => {
-        const el = event.target instanceof Element ? event.target : null;
-        const trigger = el ? el.closest("[popovertarget]") : null;
-        if (trigger) {
-          const id = trigger.getAttribute("popovertarget");
-          const target = id ? document.getElementById(id) : null;
-          if (target && normalizeMode(target)) {
-            const action = (trigger.getAttribute("popovertargetaction") || "toggle").toLowerCase();
-            if (action === "show") target.showPopover();
-            else if (action === "hide") target.hidePopover();
-            else target.togglePopover();
-            return;
-          }
-        }
-        hideAutoExceptAncestors(el);
-      });
-      document.addEventListener("keydown", (event) => {
-        if (event.key === "Escape" && openAuto.length > 0) {
-          hideOne(openAuto[openAuto.length - 1]);
-        }
-      });
-    }
-  }
-
-  // --- Engine-gap shim 2: Declarative -webkit-app-region: drag / [data-dn-drag] ---
+  // --- Declarative -webkit-app-region: drag / [data-dn-drag] ---
   if (typeof document !== "undefined") {
     const INTERACTIVE = "button, a, input, select, textarea, label, [contenteditable='true'], [role='button']";
     const readAppRegion = (el) => {
@@ -1794,7 +1692,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
     });
   }
 
-  // --- Engine-gap shim 3: <a download> for data: and blob: URLs ---
+  // --- <a download> for data: and blob: URLs ---
   if (typeof document !== "undefined") {
     document.addEventListener("click", async (event) => {
       if (event.defaultPrevented) return;
@@ -2247,7 +2145,7 @@ mod tests {
         assert!(rendered.contains("Object.defineProperty(window, \"Draconium\""));
         assert!(rendered.contains("invokeAsync"));
         assert!(rendered.contains("__draconiumResolveAsync"));
-        assert!(rendered.contains("showPopover"));
+        assert!(!rendered.contains("showPopover"));
         assert!(!rendered.contains("createElement(\"style\")"));
         assert!(rendered.contains("-webkit-app-region"));
         assert!(rendered.contains("a[download][href]"));

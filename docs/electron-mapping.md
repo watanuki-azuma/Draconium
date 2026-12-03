@@ -1,6 +1,6 @@
 # Electron 機能と Chromium 限定機能の Servo + SpiderMonkey での実装方法
 
-対象: Servo 0.8.0（Stylo 0.23 / WebRender 0.70 / SpiderMonkey）、winit 0.30.13、Windows 先行。
+対象: Servo 0.9.0（Stylo 0.25 / WebRender 0.70 / SpiderMonkey）、winit 0.30.13、Windows 先行。
 分類: **実装可** = エンジン無変更・公開 API のみでホスト実装可能 / **エンジン変更** = `vendor/` または上流 Servo の変更が必要 / **対象外** = KISS/YAGNI・方針上やらない。
 
 ## Cross-Platform Window Controls
@@ -44,7 +44,7 @@ when the app has the `WindowSizing` capability.
 | `protocol.handle`（カスタムスキーム） | `servo::protocol_handler::{ProtocolHandler, ProtocolRegistry}` ＋ `ServoBuilder::protocol_registry(...)` | `dn://app/` を常時登録（`dn_protocol.rs` ＋ `protocol.rs`）。多階層相対バンドルパス（`assets/chunks/...`、`fonts/...`、`wasm/...`）の正規化と `canonicalize()` ルート閉じ込め、拡張 MIME 表（`wasm`/`woff2`/`ttf`/`otf`/`webp`/`avif`/`mp3`/`wav`/`ogg`/`mp4`/`webm`/`map`/`md`）、`include_bytes!` による単一バイナリ埋め込みフォールバック、HTML 応答への `Content-Security-Policy`（`--csp-wasm` 対応）と `X-Content-Type-Options: nosniff` 注入を実装済み | 実装可（実装済み） |
 | `protocol` の代替としての `load_web_resource` | delegate `load_web_resource` ＋ `WebResourceLoad::intercept(...)` | 公式契約は HTTP/HTTPS リソースの横取り。カスタムスキーム配信の代替にしない | 実装可（用途限定） |
 | `ipcMain` / `ipcRenderer` / `contextBridge` | 組み込み機構なし | 同期 `Draconium.invoke` に加え、長時間のファイル・OS 操作でもレンダラを止めない相関 ID 付き非ブロッキング `Draconium.invokeAsync`（`dn-window-async:` / `dn-app-async:` → `window.__draconiumResolveAsync`）とアプリ毎の宣言的 `Capabilities` ACL（`policy.rs`）を実装済み。ホスト→ページ通知は `evaluate_javascript`（`presentation`・`state-updated`・`file-drop`・`theme-changed`・`power-event`・`global-hotkey`・`capture-saved`・`second-instance`・`open-url`・`notification-clicked` 実装済み） | 機能は実装可（実装済み） |
-| **preload の分離ワールド**（`contextBridge` 級の分離） | **Servo 0.8.0 の公開 API に存在しない**。`UserScript` はページのメインワールドで実行される | 同一 realm 上の多層防御として、① 起動毎 128-bit セッショントークン（クロージャ内秘匿）＋ネイティブ `prompt` 捕捉＋`Object.freeze` / non-configurable 化、② `UserContentManager::add_stylesheet(Rc<UserStyleSheet>)` によるインライン `<style>` 排除と厳格 CSP（`script-src 'self' dn://app; style-src 'self' dn://app; object-src 'none'`）、③ `policy.rs` によるアプリ別・子ウィンドウ減衰付き `Capabilities` ACL 強制を実装済み。完全な JS コンパートメント分離は引き続きエンジン変更枠（§4 参照） | 強化実装済み（完全分離はエンジン変更） |
+| **preload の分離ワールド**（`contextBridge` 級の分離） | **Servo 0.9.0 の公開 API に存在しない**。`UserScript` はページのメインワールドで実行される | 同一 realm 上の多層防御として、① 起動毎 128-bit セッショントークン（クロージャ内秘匿）＋ネイティブ `prompt` 捕捉＋`Object.freeze` / non-configurable 化、② 厳格な CSP（`script-src 'self' dn://app; style-src 'self' dn://app; object-src 'none'`）、③ `policy.rs` によるアプリ別・子ウィンドウ減衰付き `Capabilities` ACL 強制を実装済み。完全な JS コンパートメント分離は引き続きエンジン変更枠（§4 参照） | 強化実装済み（完全分離はエンジン変更） |
 | `dialog`（open/save/folder/message box） | `<input type=file>` 等は delegate `EmbedderControl::FilePicker`、ページ発の `SimpleDialog::{Alert, Confirm, Prompt}`、`ColorPicker`、`SelectElement` がホストへ来る | Win32 `MessageBoxW` / `GetOpenFileNameW` / `IFileOpenDialog`（フォルダ選択）/ `GetSaveFileNameW` / `ChooseColorW` / `TrackPopupMenuEx` を実装済み。JS 向けにも `Draconium.dialog.{openFile, selectFolder, saveTextFile, saveBase64File}`（`*Async` 版あり、`FileDialogs` 権限ゲート付き）を公開 | 実装可（実装済み） |
 | `Menu` / コンテキストメニュー | イベントとデータは delegate `EmbedderControl::ContextMenu`（リンク/画像/編集可否つき）で届く。描画は埋め込み側。winit にメニュー API なし | Win32 `CreatePopupMenu` / `TrackPopupMenuEx` で `ContextMenu`・`SelectElement`・トレイメニューを実装済み | 実装可（実装済み） |
 | `Tray` | Servo / winit に存在しない | `tray.rs` で専用スレッドの隠しトップレベルツールウィンドウ＋Win32 `Shell_NotifyIconW`（`--tray` で有効化、右クリックメニュー・表示切替・終了、Drop 時に `NIM_DELETE`）。トレイ有効時のみ「閉じる＝隠す」と `dn-window:hide` を許可 | 実装可（実装済み） |
@@ -67,7 +67,7 @@ when the app has the `WindowSizing` capability.
 
 分類: **動作** / **部分**（pref ゲート・不完全・要実機検証） / **ホスト代替** / **不可**。
 
-| 機能 | Servo 0.8.0 での状態 | 分類 |
+| 機能 | Servo 0.9.0 での状態 | 分類 |
 | --- | --- | --- |
 | Service Worker | pref `dom_serviceworker_enabled`、WIP。Push / Background Sync はなし | 部分 / Push は不可 |
 | WebGPU | pref `dom_webgpu_enabled`、wgpu 実装で収束中 | 部分 |
@@ -84,8 +84,8 @@ when the app has the `WindowSizing` capability.
 | WebGL 1 / 2 | WebGL1 は既定有効。WebGL2 は pref `dom_webgl2_enabled` | 動作 / 部分 |
 | WebAudio | `servo-media` で主要用途は動作、ノード単位の欠落あり。MediaRecorder・Web Speech は証跡なし | 部分 / ホスト代替 |
 | Payment Request / WebAuthn | Payment はなし。Credential Management は pref のみ | 不可 / 部分（未確認） |
-| CSS（Stylo = Firefox と同エンジン） | Grid 既定有効。Container Queries・`backdrop-filter` は pref ゲート、View Transitions・Anchor Positioning・Scroll-driven Animations は証跡なし。Popover API は未実装 | **Popover API ポリフィル実装済み**（`bridge.rs`＋`UserStyleSheet` 注入: `[popover]` 非表示・`showPopover/hidePopover/togglePopover`・`popovertarget`・ライトディスミス・`beforetoggle/toggle`、インライン `<style>` 不使用で厳格 CSP 適合） |
-| HTML フォーム部品 | ピッカー類は埋め込み側 delegate 実装が前提。`<dialog>` は部分実装、`<progress>` は 0.7.0 で新規 | ホスト側コントロール実装済み（`embedder_ui.rs` 全 6 種） |
+| CSS（Stylo = Firefox と同エンジン） | Grid は既定有効。Container Queries・`backdrop-filter` は pref ゲート。Servo 0.9.0 は Popover API を実装 | Folio のエクスポートメニューは `popovertarget` と `beforetoggle` / `toggle` を使用 |
+| HTML フォーム部品 | ピッカー類は埋め込み側 delegate 実装が前提。0.9.0 で `webkitdirectory` のフォルダー選択を追加 | ホストはファイルダイアログ権限のある WebView に OS のピッカーを表示 |
 | Chrome 拡張機能（`chrome.*`、MV3） | 拡張システム自体がない | 不可（特定の拡張の振る舞いだけホスト機能として再実装するなら可） |
 | DevTools プロトコル | CDP は不可。Firefox RDP サーバ＋Firefox クライアントが代替。自動化は W3C WebDriver | 部分（`--devtools` / `--devtools-addr` で pref 配線済み、要実機確認） |
 | EME / Widevine | CDM はライセンス済みバイナリであり Servo 埋め込み側に提供されない | 不可（保護付き配信は対象外と明示する） |
@@ -99,14 +99,14 @@ when the app has the `WindowSizing` capability.
 
 ## 4. セキュリティモデル（Electron との最大の差異）
 
-Electron の `contextBridge` は preload を分離ワールドで実行し、ページからブリッジ内部を触れないことを防御の前提にできる。**Servo 0.8.0 の `UserScript` はページのメインワールドで動くため、同一 JS realm の制約自体は残る**。
+Electron の `contextBridge` は preload を分離ワールドで実行し、ページからブリッジ内部を触れないことを防御の前提にできる。**Servo 0.9.0 の `UserScript` はページのメインワールドで動くため、同一 JS realm の制約自体は残る**。
 
 Draconium は同一 realm 上の多層防御＋ホスト境界防御を組み合わせる:
 
 1. 特権 WebView にはローカル同梱文書のみを載せる（遷移ガードでローカル `file` / `dn://app/` / `about:blank`、および明示指定時の `--dev-url http://127.0.0.1:<port>` ループバック開発サーバ以外を拒否）。
-2. `dn://app/` の HTML 応答には既定で `Content-Security-Policy`（`default-src 'self' dn://app; script-src 'self' dn://app; style-src 'self' dn://app; ...; object-src 'none'`）と `X-Content-Type-Options: nosniff` を付与し、Popover ポリフィル CSS は `UserContentManager::add_stylesheet(Rc<UserStyleSheet>)` で注入することで `'unsafe-inline'` スタイルも排除する。
+2. `dn://app/` の HTML 応答には既定で `Content-Security-Policy`（`default-src 'self' dn://app; script-src 'self' dn://app; style-src 'self' dn://app; ...; object-src 'none'`）と `X-Content-Type-Options: nosniff` を付与する。
 3. プリロード起動時に 128-bit の起動毎セッショントークンをクロージャ内のみに秘匿し、ネイティブ `window.prompt` を捕捉した上で `window.Draconium`（全サブ名前空間を含む）を再帰的に `Object.freeze`＋non-configurable 定義する。未認証の生の `window.prompt("dn-window:...")` / `window.prompt("dn-async:...")` はホスト側で拒否する。
-4. ホストは [policy.rs](../crates/draconium-host/src/policy.rs) の宣言的 `Capabilities` ACL（`ExternalLinks`, `FileDialogs`, `FileDrop`, `SafeStorage`, `Notifications`, `WindowSizing`, `OpacityControl`, `Capture`, `ClipboardRead`, `ClipboardWrite`, `Autostart`, `ProtocolClient`, `SiteData`, `ChildWindows`, `AllowedAppCommands`）により、アプリモード毎・子ウィンドウ減衰（`attenuate_for_child()`）毎に許可されたコマンドと delegate 操作のみを通す。ファイル読取は OS ドロップ・ネイティブファイルピッカーで発行した不透明なケーパビリティトークン経由のみ（最大 16 MiB、ディレクトリパス非開示）に限定する。
+4. ホストは [policy.rs](../crates/draconium-host/src/policy.rs) の宣言的 `Capabilities` ACL（`ExternalLinks`, `FileDialogs`, `FileDrop`, `SafeStorage`, `Notifications`, `WindowSizing`, `OpacityControl`, `Capture`, `ClipboardRead`, `ClipboardWrite`, `Autostart`, `ProtocolClient`, `SiteData`, `ChildWindows`, `AllowedAppCommands`）により、アプリモード毎・子ウィンドウ減衰（`attenuate_for_child()`）毎に許可されたコマンドと delegate 操作のみを通す。`Draconium.files` のファイル読取は OS ドロップ・ネイティブファイルピッカーで発行した不透明なケーパビリティトークンで制限する（最大 16 MiB、ディレクトリパス非開示）。
 5. Node がレンダラに存在しないこと自体が Electron 比の安全側の差分であり、これを崩す汎用コマンドを足さない。
 
 ## 5. ハードな除外事項（製品判断として明示）
@@ -118,7 +118,7 @@ Draconium は同一 realm 上の多層防御＋ホスト境界防御を組み合
 
 ## 出典
 
-- Servo 0.8.0 ソース（GitHub タグ `v0.8.0`）: `components/servo/{lib.rs, webview.rs, webview_delegate.rs, servo.rs, user_content_manager.rs}`、`components/net/protocols/{mod.rs, data.rs}`、`components/shared/net/response.rs`、`components/shared/embedder/`
+- Servo 0.9.0 ソース（[`release/v0.9` の固定コミット](https://github.com/servo/servo/tree/d3c09dcb1e33f1106af961a2bb2e9db953b1edf8)）: `components/servo/{lib.rs, webview.rs, webview_delegate.rs, servo.rs, user_content_manager.rs}`、`components/net/protocols/{mod.rs, data.rs}`、`components/shared/net/response.rs`、`components/shared/embedder/`
 - Servo Book（実験的機能・DevTools）: https://book.servo.org/design-documentation/experimental-features.html / https://book.servo.org/contributing/devtools.html
 - Electron 公式ドキュメント（app / BrowserWindow / webContents / session / protocol / safeStorage / セキュリティ）: https://www.electronjs.org/docs/latest/
 - winit 0.30.13 ソース（`window.rs`、`platform/windows.rs`）
