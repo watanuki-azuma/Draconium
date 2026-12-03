@@ -63,6 +63,7 @@ mod platform_capabilities;
 mod platform_services;
 mod policy;
 mod protocol;
+mod transfer;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod tray;
 mod unix_platform;

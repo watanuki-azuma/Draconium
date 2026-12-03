@@ -243,6 +243,8 @@ pub enum WindowCommand {
     FileReadText,
     /// Read base64 bytes from a capability-scoped file token (dropped or picked).
     FileReadBase64,
+    /// Copy a capability-scoped file to a destination chosen in a native dialog.
+    FileCopyTo,
     /// Encrypt UTF-8 text with Windows DPAPI (`safeStorage.encrypt`).
     SafeStorageEncrypt,
     /// Decrypt base64 ciphertext with Windows DPAPI (`safeStorage.decrypt`).
@@ -330,6 +332,7 @@ impl WindowCommand {
             Self::DialogSaveFile => "dialog-save-file",
             Self::FileReadText => "file-read-text",
             Self::FileReadBase64 => "file-read-base64",
+            Self::FileCopyTo => "file-copy-to",
             Self::SafeStorageEncrypt => "safe-storage-encrypt",
             Self::SafeStorageDecrypt => "safe-storage-decrypt",
             Self::Notify => "notify",
@@ -532,6 +535,7 @@ fn parse_window_command_name(name: &str) -> Option<WindowCommand> {
         "dialog-save-file" => Some(WindowCommand::DialogSaveFile),
         "file-read-text" => Some(WindowCommand::FileReadText),
         "file-read-base64" => Some(WindowCommand::FileReadBase64),
+        "file-copy-to" => Some(WindowCommand::FileCopyTo),
         "safe-storage-encrypt" => Some(WindowCommand::SafeStorageEncrypt),
         "safe-storage-decrypt" => Some(WindowCommand::SafeStorageDecrypt),
         "notify" => Some(WindowCommand::Notify),
@@ -1558,6 +1562,13 @@ pub const PRELOAD_SCRIPT: &str = r#"
     readTextAsync(token) { return callHostWindowAsync("file-read-text", token == null ? "" : String(token), false); },
     readBase64(token) { return callHostWindow("file-read-base64", token == null ? "" : String(token)); },
     readBase64Async(token) { return callHostWindowAsync("file-read-base64", token == null ? "" : String(token), false); },
+    copyToAsync(token, options) {
+      const opts = options && typeof options === "object" ? options : {};
+      return callHostWindowAsync("file-copy-to", JSON.stringify({
+        token: token == null ? "" : String(token),
+        name: opts.name == null ? null : String(opts.name),
+      }), false);
+    },
   });
 
   const safeStorageApi = Object.freeze({

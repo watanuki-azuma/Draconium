@@ -1621,6 +1621,9 @@ impl Delegate {
             WindowCommand::FileReadText => {
                 return self.files.borrow().read_text(payload);
             }
+            WindowCommand::FileCopyTo => {
+                return Err("Use files.copyToAsync for native copies.".to_owned());
+            }
             WindowCommand::FileReadBase64 => {
                 return self.files.borrow().read_base64(payload);
             }
@@ -1903,6 +1906,35 @@ impl Delegate {
                     embedder_ui::show_select_folder_dialog(hwnd, &title, non_interactive)
                         .map(|folder| folder.to_string_lossy().into_owned())
                         .ok_or_else(|| "cancelled".to_owned())
+                })
+            }
+            WindowCommand::FileCopyTo => {
+                if payload.len() > 4096 {
+                    return Err("File copy request too large.".to_owned());
+                }
+                let token = crate::json::json_get_string(payload, "token")
+                    .ok_or_else(|| "An authorized file token is required.".to_owned())?;
+                let source = self.files.borrow().resolve_path(&token)?;
+                let name = crate::json::json_get_string(payload, "name")
+                    .or_else(|| {
+                        source
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| "download.bin".to_owned());
+                let suggested = platform_services::sanitize_suggested_filename(&name);
+                let hwnd = hwnd_of(&self.window);
+                let non_interactive = self.non_interactive;
+                self.spawn_async(call_id, move || {
+                    let destination =
+                        embedder_ui::show_save_file_dialog(hwnd, &suggested, &[], non_interactive)
+                            .ok_or_else(|| "cancelled".to_owned())?;
+                    crate::transfer::copy_new_file(&source, &destination)
+                        .map_err(|error| format!("File copy failed: {error}"))?;
+                    Ok(destination
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or(suggested))
                 })
             }
             WindowCommand::SafeStorageEncrypt => {
