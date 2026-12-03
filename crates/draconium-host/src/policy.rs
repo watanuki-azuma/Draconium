@@ -29,6 +29,7 @@ pub enum Capability {
     ExternalLinks,
     FileDialogs,
     FileDrop,
+    LargeFileTransfer,
     SafeStorage,
     Notifications,
     NativeMenus,
@@ -50,6 +51,7 @@ impl Capability {
             Self::ExternalLinks => "external_links",
             Self::FileDialogs => "file_dialogs",
             Self::FileDrop => "file_drop",
+            Self::LargeFileTransfer => "large_file_transfer",
             Self::SafeStorage => "safe_storage",
             Self::Notifications => "notifications",
             Self::NativeMenus => "native_menus",
@@ -73,6 +75,7 @@ pub struct Capabilities {
     pub allow_external_links: bool,
     pub allow_file_dialogs: bool,
     pub allow_file_drop: bool,
+    pub allow_large_file_transfer: bool,
     /// Also allow child windows to read files explicitly dropped into them.
     pub allow_child_file_drop: bool,
     pub allow_safe_storage: bool,
@@ -100,6 +103,7 @@ impl Capabilities {
             allow_external_links: false,
             allow_file_dialogs: false,
             allow_file_drop: false,
+            allow_large_file_transfer: false,
             allow_child_file_drop: false,
             allow_safe_storage: false,
             allow_notifications: false,
@@ -129,6 +133,7 @@ impl Capabilities {
             allow_external_links: true,
             allow_file_dialogs: true,
             allow_file_drop: true,
+            allow_large_file_transfer: false,
             allow_child_file_drop: false,
             allow_safe_storage: true,
             allow_notifications: true,
@@ -177,6 +182,12 @@ impl Capabilities {
 
     pub fn with_file_dialogs(mut self, allow: bool) -> Self {
         self.allow_file_dialogs = allow;
+        self
+    }
+
+    /// Permit native copy of an authorized file through a user-selected save destination.
+    pub fn with_large_file_transfer(mut self, allow: bool) -> Self {
+        self.allow_large_file_transfer = allow;
         self
     }
 
@@ -291,6 +302,7 @@ impl Capabilities {
             allow_external_links: self.allow_external_links,
             allow_file_dialogs: false,
             allow_file_drop: self.allow_file_drop && self.allow_child_file_drop,
+            allow_large_file_transfer: false,
             allow_child_file_drop: false,
             allow_safe_storage: false,
             allow_notifications: self.allow_notifications,
@@ -315,6 +327,7 @@ impl Capabilities {
             Capability::ExternalLinks => self.allow_external_links,
             Capability::FileDialogs => self.allow_file_dialogs,
             Capability::FileDrop => self.allow_file_drop,
+            Capability::LargeFileTransfer => self.allow_large_file_transfer,
             Capability::SafeStorage => self.allow_safe_storage,
             Capability::Notifications => self.allow_notifications,
             Capability::NativeMenus => self.allow_native_menus,
@@ -361,6 +374,10 @@ impl Capabilities {
                 } else {
                     Err("file_access")
                 }
+            }
+            "file-copy-to" => {
+                self.check(Capability::LargeFileTransfer)?;
+                self.check(Capability::FileDialogs)
             }
             "safe-storage-encrypt" | "safe-storage-decrypt" => self.check(Capability::SafeStorage),
             "notify" | "request-user-attention" => self.check(Capability::Notifications),
@@ -610,6 +627,22 @@ mod tests {
         assert!(locked.check_window_command_name("drag").is_err());
         assert!(locked.check_window_command_name("capture-png").is_ok());
         assert!(locked.check_window_command_name("get-platform").is_ok());
+    }
+
+    #[test]
+    fn large_file_transfer_is_opt_in_with_dialogs_and_never_inherited() {
+        let default = Capabilities::standard_desktop();
+        assert!(default.check_window_command_name("file-copy-to").is_err());
+        let transfer = Capabilities::restricted().with_large_file_transfer(true);
+        assert!(transfer.check_window_command_name("file-copy-to").is_err());
+        let enabled = transfer.with_file_dialogs(true);
+        assert!(enabled.check_window_command_name("file-copy-to").is_ok());
+        assert!(
+            enabled
+                .attenuate_for_child()
+                .check_window_command_name("file-copy-to")
+                .is_err()
+        );
     }
 
     #[test]
