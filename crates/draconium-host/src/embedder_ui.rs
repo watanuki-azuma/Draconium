@@ -236,6 +236,7 @@ mod win32 {
     const MF_GRAYED: u32 = 0x0000_0001;
     const MF_DISABLED: u32 = 0x0000_0002;
     const MF_CHECKED: u32 = 0x0000_0008;
+    const MF_POPUP: u32 = 0x0000_0010;
     const MF_SEPARATOR: u32 = 0x0000_0800;
 
     const TPM_LEFTALIGN: u32 = 0x0000_0000;
@@ -557,6 +558,114 @@ mod win32 {
         }
     }
 
+    pub(super) fn show_app_popup_menu(
+        hwnd: Hwnd,
+        client_x: i32,
+        client_y: i32,
+        entries: &[crate::native_menu::Entry],
+    ) -> Result<Option<String>, &'static str> {
+        use crate::native_menu::Entry;
+
+        struct OwnedMenu(Hmenu);
+        impl Drop for OwnedMenu {
+            fn drop(&mut self) {
+                // SAFETY: This guard owns a live HMENU.
+                unsafe { DestroyMenu(self.0) };
+            }
+        }
+
+        fn build<'a>(
+            entries: &'a [Entry],
+            ids: &mut Vec<Option<&'a str>>,
+            parent_enabled: bool,
+        ) -> Result<OwnedMenu, &'static str> {
+            // SAFETY: Menu operations are on the window's UI thread. Win32
+            // copies supplied label strings and takes ownership of each
+            // submenu only after successful insertion.
+            unsafe {
+                let handle = CreatePopupMenu();
+                if handle.is_null() {
+                    return Err("could not create native menu");
+                }
+                let menu = OwnedMenu(handle);
+                for entry in entries {
+                    let added = match entry {
+                        Entry::Separator => AppendMenuW(menu.0, MF_SEPARATOR, 0, ptr::null()),
+                        Entry::Item {
+                            id,
+                            label,
+                            enabled,
+                            checked,
+                        } => {
+                            let mut flags = MF_STRING;
+                            if !*enabled {
+                                flags |= MF_GRAYED;
+                            }
+                            if *checked {
+                                flags |= MF_CHECKED;
+                            }
+                            ids.push((parent_enabled && *enabled).then_some(id.as_str()));
+                            let label = encode_wide_nul(&label.replace('&', "&&"));
+                            AppendMenuW(menu.0, flags, ids.len(), label.as_ptr())
+                        }
+                        Entry::Submenu {
+                            label,
+                            enabled,
+                            entries,
+                        } => {
+                            let child = build(entries, ids, parent_enabled && *enabled)?;
+                            let flags = MF_POPUP | if *enabled { 0 } else { MF_GRAYED };
+                            let label = encode_wide_nul(&label.replace('&', "&&"));
+                            let result =
+                                AppendMenuW(menu.0, flags, child.0 as usize, label.as_ptr());
+                            if result != 0 {
+                                std::mem::forget(child);
+                            }
+                            result
+                        }
+                    };
+                    if added == 0 {
+                        return Err("could not populate native menu");
+                    }
+                }
+                Ok(menu)
+            }
+        }
+
+        if hwnd == 0 {
+            return Err("native menu requires a valid window");
+        }
+        let mut ids = Vec::new();
+        let menu = build(entries, &mut ids, true)?;
+        let mut point = Point {
+            x: client_x,
+            y: client_y,
+        };
+        // SAFETY: The owner HWND is the calling WebView's window and the
+        // menu stays alive for the whole blocking Win32 tracking call.
+        let selected = unsafe {
+            if ClientToScreen(hwnd, &mut point) == 0 {
+                return Err("could not locate native menu anchor");
+            }
+            SetForegroundWindow(hwnd);
+            let result = TrackPopupMenuEx(
+                menu.0,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                hwnd,
+                ptr::null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            result
+        };
+
+        Ok((selected > 0)
+            .then(|| ids.get(selected as usize - 1).copied().flatten())
+            .flatten()
+            .map(str::to_owned))
+    }
+
     pub fn show_open_file_dialog(
         hwnd: Hwnd,
         extensions: &[String],
@@ -776,6 +885,27 @@ pub fn show_popup_menu(
     {
         let _ = (hwnd, client_x, client_y);
         None
+    }
+}
+
+pub(crate) fn show_app_popup_menu(
+    hwnd: isize,
+    x: i32,
+    y: i32,
+    entries: &[crate::native_menu::Entry],
+    non_interactive: bool,
+) -> Result<Option<String>, &'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        if non_interactive {
+            return Ok(None);
+        }
+        win32::show_app_popup_menu(hwnd, x, y, entries)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd, x, y, entries, non_interactive);
+        Err("native application menus are not supported on this OS")
     }
 }
 
