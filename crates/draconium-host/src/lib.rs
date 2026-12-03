@@ -70,6 +70,8 @@ mod tray;
 mod unix_platform;
 mod window_state;
 
+mod lifecycle;
+
 pub use url::Url;
 
 pub use crate::bridge::DevOrigin;
