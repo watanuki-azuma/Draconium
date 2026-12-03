@@ -43,6 +43,7 @@ use winit::window::{
 use crate::bridge::{self, BridgeCommand, DevOrigin, WindowCommand};
 use crate::embedder_ui::{self, PopupMenuEntry};
 use crate::input;
+use crate::lifecycle::{self, Action as LifecycleAction, Lifecycle, Phase as LifecyclePhase};
 use crate::platform_services::{
     self, FileAccessRegistry, MAX_CAPABILITY_FILE_BYTES, SingleInstanceLock,
 };
@@ -114,6 +115,8 @@ pub struct HostConfig {
     pub backdrop_filter: bool,
     /// Enables built-in reload shortcuts (`F5`, `Ctrl+R`, `Ctrl+F5`, `Ctrl+Shift+R`).
     pub allow_reload_shortcuts: bool,
+    /// Wait for an opted-in page to finish saving before a native close or reload.
+    pub allow_async_close: bool,
 }
 
 impl HostConfig {
@@ -140,6 +143,7 @@ impl HostConfig {
             allow_wasm_csp: false,
             backdrop_filter: true,
             allow_reload_shortcuts: true,
+            allow_async_close: false,
         }
     }
 
@@ -228,6 +232,12 @@ impl HostConfig {
 
     pub fn with_backdrop_filter(mut self, enabled: bool) -> Self {
         self.backdrop_filter = enabled;
+        self
+    }
+
+    /// Enables promise-based page close/reload guards for this host and its child windows.
+    pub fn with_async_close(mut self, enabled: bool) -> Self {
+        self.allow_async_close = enabled;
         self
     }
 
@@ -864,6 +874,8 @@ struct Delegate {
     reload_in_progress: Cell<bool>,
     reload_requested: Cell<bool>,
     hard_reload_requested: Cell<bool>,
+    allow_async_close: bool,
+    lifecycle: Lifecycle,
     primary_down: Cell<bool>,
     pending_move: Cell<Option<(window_state::LogicalPosition, Instant)>>,
     ignore_move_until: Cell<Option<Instant>>,
@@ -2023,6 +2035,10 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
+        if status != LoadStatus::Complete && self.lifecycle.current().is_some() {
+            self.lifecycle.deny();
+            self.waker.wake();
+        }
         if status == LoadStatus::Complete {
             self.waker.wake();
         }
@@ -2487,6 +2503,11 @@ fn close_poll_deadline(now: Instant) -> Instant {
 }
 
 fn request_close(webview: &WebView, delegate: &Rc<Delegate>) {
+    if delegate.allow_async_close {
+        delegate.exit_requested.set(true);
+        delegate.waker.wake();
+        return;
+    }
     if delegate.close_in_progress.get() || delegate.should_exit.get() {
         return;
     }
@@ -2546,6 +2567,190 @@ fn handle_reload_requests(webview: &WebView, delegate: &Rc<Delegate>, servo: &Se
         }
         delegate_cb.waker.wake();
     });
+}
+
+fn async_quit_pending(delegate: &Delegate) -> bool {
+    delegate
+        .lifecycle
+        .current()
+        .is_some_and(|attempt| attempt.action == LifecycleAction::Quit)
+}
+
+fn begin_async_lifecycle(webview: &WebView, delegate: &Rc<Delegate>, action: LifecycleAction) {
+    let Some(attempt) = delegate.lifecycle.begin(action, Instant::now()) else {
+        return;
+    };
+    if webview.load_status() != LoadStatus::Complete || !delegate.is_active_page_origin(webview) {
+        delegate.lifecycle.deny();
+        return;
+    }
+    delegate.flush_pending_move(true);
+    let delegate_cb = delegate.clone();
+    webview.evaluate_javascript(lifecycle::install_script(attempt), move |result| {
+        let phase = if matches!(result, Ok(JSValue::Boolean(true))) {
+            LifecyclePhase::Waiting
+        } else {
+            LifecyclePhase::Denied
+        };
+        delegate_cb
+            .lifecycle
+            .transition(attempt, phase, Instant::now());
+        delegate_cb.waker.wake();
+    });
+}
+
+fn poll_async_lifecycle(webview: &WebView, delegate: &Rc<Delegate>) {
+    let now = Instant::now();
+    delegate.lifecycle.expire(now);
+    let Some(attempt) = delegate.lifecycle.current() else {
+        return;
+    };
+    if webview.load_status() != LoadStatus::Complete || !delegate.is_active_page_origin(webview) {
+        delegate.lifecycle.deny();
+        return;
+    }
+    if attempt.phase != LifecyclePhase::Waiting {
+        return;
+    }
+    delegate
+        .lifecycle
+        .transition(attempt, LifecyclePhase::Reading, now);
+    let Some(reading) = delegate.lifecycle.current() else {
+        return;
+    };
+    if reading.phase != LifecyclePhase::Reading {
+        return;
+    }
+    let delegate_cb = delegate.clone();
+    webview.evaluate_javascript(lifecycle::read_script(attempt), move |result| {
+        let phase = match result {
+            Ok(JSValue::String(value)) if value == "allowed" => LifecyclePhase::Allowed,
+            Ok(JSValue::String(value)) if value == "waiting" => LifecyclePhase::Waiting,
+            _ => LifecyclePhase::Denied,
+        };
+        delegate_cb
+            .lifecycle
+            .transition(reading, phase, Instant::now());
+        if phase != LifecyclePhase::Waiting {
+            delegate_cb.waker.wake();
+        }
+    });
+}
+
+fn cancel_async_lifecycle(webview: &WebView, delegate: &Delegate) {
+    let pending = delegate.lifecycle.current();
+    delegate.lifecycle.clear();
+    if let Some(attempt) = pending
+        && webview.load_status() == LoadStatus::Complete
+        && delegate.is_active_page_origin(webview)
+    {
+        webview.evaluate_javascript(lifecycle::cancel_script(attempt), |_| {});
+    }
+}
+
+fn process_individual_lifecycle(webview: &WebView, delegate: &Rc<Delegate>, servo: &Servo) {
+    let close = delegate.exit_requested.replace(false);
+    let hard = delegate.hard_reload_requested.replace(false);
+    let reload = delegate.reload_requested.replace(false);
+    if delegate.should_exit.get() {
+        return;
+    }
+    if delegate.lifecycle.current().is_none() {
+        if close {
+            begin_async_lifecycle(webview, delegate, LifecycleAction::Close);
+        } else if hard || reload {
+            let action = if hard {
+                LifecycleAction::HardReload
+            } else {
+                LifecycleAction::Reload
+            };
+            begin_async_lifecycle(webview, delegate, action);
+        }
+    }
+    poll_async_lifecycle(webview, delegate);
+    let Some(attempt) = delegate.lifecycle.current() else {
+        return;
+    };
+    match attempt.phase {
+        LifecyclePhase::Allowed => {
+            delegate.lifecycle.clear();
+            match attempt.action {
+                LifecycleAction::Close => delegate.should_exit.set(true),
+                LifecycleAction::HardReload => {
+                    servo.network_manager().clear_cache();
+                    webview.reload();
+                }
+                LifecycleAction::Reload => webview.reload(),
+                LifecycleAction::Quit => {}
+            }
+        }
+        LifecyclePhase::Denied => cancel_async_lifecycle(webview, delegate),
+        _ => {}
+    }
+}
+
+fn handle_async_lifecycle(state: &State) {
+    let primary = &state.delegate;
+    let quit = primary.exit_requested.replace(false);
+    if quit
+        && !primary.should_exit.get()
+        && primary.lifecycle.current().is_none()
+        && state
+            .child_windows
+            .iter()
+            .all(|child| child.delegate.lifecycle.current().is_none())
+    {
+        begin_async_lifecycle(&state.webview, primary, LifecycleAction::Quit);
+        for child in &state.child_windows {
+            begin_async_lifecycle(&child.webview, &child.delegate, LifecycleAction::Quit);
+        }
+    }
+    if async_quit_pending(primary) {
+        // Repeated close/reload requests during a save are coalesced.
+        let views = std::iter::once((primary, &state.webview)).chain(
+            state
+                .child_windows
+                .iter()
+                .map(|child| (&child.delegate, &child.webview)),
+        );
+        let mut all_allowed = true;
+        let mut denied = false;
+        for (delegate, webview) in views.clone() {
+            delegate.exit_requested.set(false);
+            delegate.reload_requested.set(false);
+            delegate.hard_reload_requested.set(false);
+            poll_async_lifecycle(webview, delegate);
+            let phase = delegate.lifecycle.current().map(|attempt| attempt.phase);
+            all_allowed &= phase == Some(LifecyclePhase::Allowed) && !delegate.should_exit.get();
+            denied |= phase == Some(LifecyclePhase::Denied) || delegate.should_exit.get();
+        }
+        if denied {
+            for (delegate, webview) in views {
+                cancel_async_lifecycle(webview, delegate);
+            }
+            // Wake to process child openings held until the quit decision.
+            primary.waker.wake();
+        } else if all_allowed {
+            for (delegate, _) in views {
+                delegate.lifecycle.clear();
+            }
+            primary.should_exit.set(true);
+        }
+    } else {
+        process_individual_lifecycle(&state.webview, primary, &state.servo);
+        for child in &state.child_windows {
+            process_individual_lifecycle(&child.webview, &child.delegate, &state.servo);
+        }
+    }
+    // JS evaluation callbacks and app IPC remain serviceable during a save.
+    if primary.lifecycle.current().is_some()
+        || state
+            .child_windows
+            .iter()
+            .any(|child| child.delegate.lifecycle.current().is_some())
+    {
+        state.servo.spin_event_loop();
+    }
 }
 
 fn target_delegate_and_webview(
@@ -2831,6 +3036,8 @@ fn spawn_child_window(
         reload_in_progress: Cell::new(false),
         reload_requested: Cell::new(false),
         hard_reload_requested: Cell::new(false),
+        allow_async_close: state.delegate.allow_async_close,
+        lifecycle: Lifecycle::default(),
         primary_down: Cell::new(false),
         pending_move: Cell::new(None),
         ignore_move_until: Cell::new(None),
@@ -3157,6 +3364,8 @@ impl ApplicationHandler<HostEvent> for App {
             reload_in_progress: Cell::new(false),
             reload_requested: Cell::new(false),
             hard_reload_requested: Cell::new(false),
+            allow_async_close: config.allow_async_close,
+            lifecycle: Lifecycle::default(),
             primary_down: Cell::new(false),
             pending_move: Cell::new(None),
             ignore_move_until: Cell::new(Some(Instant::now() + PROGRAMMATIC_MOVE_GRACE)),
@@ -3467,8 +3676,11 @@ impl ApplicationHandler<HostEvent> for App {
                 state.servo.spin_event_loop();
             }
         }
-        // Spawn any queued child windows (`Draconium.window.openChild` / `window.open`).
-        if let Some(state) = &mut self.state {
+        // Keep the set of WebViews fixed while an asynchronous quit is in flight.
+        // On cancellation the queued openings can proceed normally.
+        if let Some(state) = &mut self.state
+            && !async_quit_pending(&state.delegate)
+        {
             let mut spawned = false;
             loop {
                 let next_req = state
@@ -3561,18 +3773,19 @@ impl ApplicationHandler<HostEvent> for App {
         }
         // A page-issued `dn-window:close` runs the same close flow as the
         // window's close button (including the before-close hook).
-        if let Some(state) = &self.state
-            && state.delegate.exit_requested.get()
-            && !state.delegate.close_in_progress.get()
-        {
-            state.delegate.exit_requested.set(false);
-            request_close(&state.webview, &state.delegate);
-        }
-        // Process bridge and keyboard reloads for the originating WebView.
         if let Some(state) = &self.state {
-            handle_reload_requests(&state.webview, &state.delegate, &state.servo);
-            for child in &state.child_windows {
-                handle_reload_requests(&child.webview, &child.delegate, &state.servo);
+            if state.delegate.allow_async_close {
+                handle_async_lifecycle(state);
+            } else {
+                if state.delegate.exit_requested.get() && !state.delegate.close_in_progress.get() {
+                    state.delegate.exit_requested.set(false);
+                    request_close(&state.webview, &state.delegate);
+                }
+                // Process bridge and keyboard reloads for the originating WebView.
+                handle_reload_requests(&state.webview, &state.delegate, &state.servo);
+                for child in &state.child_windows {
+                    handle_reload_requests(&child.webview, &child.delegate, &state.servo);
+                }
             }
         }
         // Reap any child windows that requested close or received `notify_closed`.
@@ -3652,9 +3865,19 @@ impl ApplicationHandler<HostEvent> for App {
             deadline = Some(deadline.map_or(due, |d| d.min(due)));
         }
         if let Some(state) = &self.state
-            && state.delegate.close_in_progress.get()
+            && (state.delegate.close_in_progress.get()
+                || state.delegate.lifecycle.current().is_some()
+                || state
+                    .child_windows
+                    .iter()
+                    .any(|child| child.delegate.lifecycle.current().is_some()))
         {
-            let close_wake = close_poll_deadline(Instant::now());
+            let now = Instant::now();
+            let close_wake = if state.delegate.allow_async_close {
+                now + lifecycle::POLL_INTERVAL
+            } else {
+                close_poll_deadline(now)
+            };
             deadline = Some(deadline.map_or(close_wake, |d| d.min(close_wake)));
         }
         if let Some(runner) = &self.self_test {
@@ -3687,7 +3910,12 @@ impl ApplicationHandler<HostEvent> for App {
             {
                 match event {
                     WindowEvent::CloseRequested => {
-                        state.child_windows.remove(idx);
+                        let child = &state.child_windows[idx];
+                        if child.delegate.allow_async_close {
+                            request_close(&child.webview, &child.delegate);
+                        } else {
+                            state.child_windows.remove(idx);
+                        }
                     }
                     WindowEvent::RedrawRequested => {
                         let child = &state.child_windows[idx];
