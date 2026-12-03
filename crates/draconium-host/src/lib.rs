@@ -60,6 +60,8 @@ mod host;
 mod input;
 #[doc(hidden)]
 pub mod json;
+#[cfg(target_os = "windows")]
+mod native_tooltip;
 mod platform_capabilities;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod platform_services;

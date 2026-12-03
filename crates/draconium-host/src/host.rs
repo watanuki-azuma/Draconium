@@ -116,6 +116,8 @@ pub struct HostConfig {
     pub allow_wasm_csp: bool,
     /// Enables Servo's CSS backdrop filters.
     pub backdrop_filter: bool,
+    /// Shows Servo hover tooltips using a native tracking control on Windows.
+    pub native_tooltips: bool,
     /// Enables built-in reload shortcuts (`F5`, `Ctrl+R`, `Ctrl+F5`, `Ctrl+Shift+R`).
     pub allow_reload_shortcuts: bool,
     /// Wait for an opted-in page to finish saving before a native close or reload.
@@ -145,9 +147,17 @@ impl HostConfig {
             dev_origin: None,
             allow_wasm_csp: false,
             backdrop_filter: true,
+            native_tooltips: false,
             allow_reload_shortcuts: true,
             allow_async_close: false,
         }
+    }
+
+    /// Opts in to native Windows tooltip display on the main and child windows.
+    /// Other platforms and non-interactive runs ignore this setting.
+    pub fn with_native_tooltips(mut self, enabled: bool) -> Self {
+        self.native_tooltips = enabled;
+        self
     }
 
     pub fn with_window(mut self, window: WindowConfig) -> Self {
@@ -868,6 +878,10 @@ struct Delegate {
     dark_theme: Cell<bool>,
     window_visible: Cell<bool>,
     input_method: Cell<Option<EmbedderControlId>>,
+    #[cfg(target_os = "windows")]
+    tooltip: RefCell<Option<(EmbedderControlId, crate::native_tooltip::NativeTooltip)>>,
+    #[cfg(target_os = "windows")]
+    native_tooltips: bool,
     animating: Cell<bool>,
     has_painted: Cell<bool>,
     close_in_progress: Cell<bool>,
@@ -930,6 +944,21 @@ fn effective_window_limits(
 
 /// How long a move burst must be quiet before its final position is saved.
 const MOVE_SAVE_QUIET: Duration = Duration::from_millis(400);
+
+fn clears_tooltip(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::Moved(_)
+            | WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Focused(false)
+            | WindowEvent::CloseRequested
+            | WindowEvent::Destroyed
+    )
+}
 
 fn hwnd_of(window: &Window) -> isize {
     #[cfg(target_os = "windows")]
@@ -1251,7 +1280,15 @@ impl Delegate {
         self.handler.borrow_mut().on_window_moved(position);
     }
 
+    fn dismiss_native_tooltip(&self) {
+        #[cfg(target_os = "windows")]
+        self.tooltip.borrow_mut().take();
+    }
+
     fn set_window_visible(&self, visible: bool) {
+        if !visible {
+            self.dismiss_native_tooltip();
+        }
         self.window_visible.set(visible);
         self.window.set_visible(visible);
         if visible {
@@ -2206,6 +2243,7 @@ impl WebViewDelegate for Delegate {
         self.close_in_progress.set(false);
         self.close_started_at.set(None);
         self.should_exit.set(true);
+        self.dismiss_native_tooltip();
         self.waker.wake();
     }
 
@@ -2238,6 +2276,7 @@ impl WebViewDelegate for Delegate {
             self.dev_origin.as_ref(),
         ) {
             request.allow();
+            self.dismiss_native_tooltip();
         } else {
             request.deny();
         }
@@ -2533,11 +2572,36 @@ impl WebViewDelegate for Delegate {
                 }
                 picker.submit();
             }
-            EmbedderControl::Tooltip(_) => {}
+            EmbedderControl::Tooltip(tooltip) => {
+                #[cfg(not(target_os = "windows"))]
+                let _ = tooltip;
+                #[cfg(target_os = "windows")]
+                if self.native_tooltips && !self.non_interactive {
+                    self.dismiss_native_tooltip();
+                    if let Some(popup) = crate::native_tooltip::NativeTooltip::show(
+                        hwnd,
+                        &tooltip.text,
+                        self.window.scale_factor(),
+                    ) {
+                        *self.tooltip.borrow_mut() = Some((tooltip.id, popup));
+                    }
+                }
+            }
         }
     }
 
     fn hide_embedder_control(&self, _: WebView, id: EmbedderControlId) {
+        #[cfg(target_os = "windows")]
+        {
+            let matches = self
+                .tooltip
+                .borrow()
+                .as_ref()
+                .is_some_and(|(current, _)| *current == id);
+            if matches {
+                self.dismiss_native_tooltip();
+            }
+        }
         if self.input_method.get() == Some(id) {
             self.input_method.set(None);
             self.window.set_ime_allowed(false);
@@ -3217,6 +3281,10 @@ fn spawn_child_window(
         dark_theme: Cell::new(dark),
         window_visible: Cell::new(true),
         input_method: Cell::new(None),
+        #[cfg(target_os = "windows")]
+        tooltip: RefCell::new(None),
+        #[cfg(target_os = "windows")]
+        native_tooltips: state.delegate.native_tooltips,
         animating: Cell::new(false),
         has_painted: Cell::new(false),
         close_in_progress: Cell::new(false),
@@ -3543,6 +3611,10 @@ impl ApplicationHandler<HostEvent> for App {
             dark_theme: Cell::new(initial_dark),
             window_visible: Cell::new(!config.window.start_hidden),
             input_method: Cell::new(None),
+            #[cfg(target_os = "windows")]
+            tooltip: RefCell::new(None),
+            #[cfg(target_os = "windows")]
+            native_tooltips: config.native_tooltips,
             animating: Cell::new(false),
             has_painted: Cell::new(false),
             close_in_progress: Cell::new(false),
@@ -4104,6 +4176,9 @@ impl ApplicationHandler<HostEvent> for App {
                 .iter()
                 .position(|c| c.window_id == window_id)
             {
+                if clears_tooltip(&event) {
+                    state.child_windows[idx].delegate.dismiss_native_tooltip();
+                }
                 match event {
                     WindowEvent::CloseRequested => {
                         let child = &state.child_windows[idx];
@@ -4278,6 +4353,9 @@ impl ApplicationHandler<HostEvent> for App {
                 state.servo.spin_event_loop();
             }
             return;
+        }
+        if clears_tooltip(&event) {
+            state.delegate.dismiss_native_tooltip();
         }
         let webview = &state.webview;
         match event {
