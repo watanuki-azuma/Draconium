@@ -40,7 +40,7 @@ use winit::window::{
     Fullscreen, ResizeDirection, UserAttentionType, Window, WindowId, WindowLevel,
 };
 
-use crate::bridge::{self, BridgeCommand, DevOrigin, WindowCommand};
+use crate::bridge::{self, AsyncCallId, BridgeCommand, DevOrigin, WindowCommand};
 use crate::embedder_ui::{self, PopupMenuEntry};
 use crate::input;
 use crate::lifecycle::{self, Action as LifecycleAction, Lifecycle, Phase as LifecyclePhase};
@@ -630,22 +630,22 @@ enum CaptureFormat {
 struct PendingCapture {
     format: CaptureFormat,
     suggested: String,
-    call_id: Option<u64>,
+    call_id: Option<AsyncCallId>,
 }
 
 enum PendingSessionOp {
     ListSiteData {
-        call_id: Option<u64>,
+        call_id: Option<AsyncCallId>,
     },
     ClearSiteData {
-        call_id: Option<u64>,
+        call_id: Option<AsyncCallId>,
     },
     ClearCookies {
         session_only: bool,
-        call_id: Option<u64>,
+        call_id: Option<AsyncCallId>,
     },
     ClearCache {
-        call_id: Option<u64>,
+        call_id: Option<AsyncCallId>,
     },
 }
 
@@ -656,19 +656,19 @@ enum PendingChildWindow {
         title: String,
         width: u32,
         height: u32,
-        call_id: Option<u64>,
+        call_id: Option<AsyncCallId>,
     },
     FromServoRequest(CreateNewWebViewRequest),
 }
 
 enum PendingAsyncTask {
     App {
-        call_id: u64,
+        call_id: AsyncCallId,
         command: String,
         payload: String,
     },
     Window {
-        call_id: u64,
+        call_id: AsyncCallId,
         command: WindowCommand,
         payload: String,
         parse_json: bool,
@@ -726,6 +726,7 @@ struct FileDropState {
     paths: Vec<PathBuf>,
     position: Option<PhysicalPosition<i32>>,
     extra_files: usize,
+    document: Option<lifecycle::DocumentLease>,
 }
 
 impl FileDropState {
@@ -749,8 +750,16 @@ impl FileDropState {
         if !delegate.capabilities.allow_file_drop {
             return;
         }
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|lease| !lease.is_current())
+        {
+            *self = Self::default();
+        }
         if self.paths.is_empty() {
             self.position = current_drop_position(&delegate.window);
+            self.document = Some(delegate.document.lease());
         }
         if self.paths.len() < platform_services::MAX_CAPABILITY_TOKENS {
             self.paths.push(path);
@@ -760,12 +769,21 @@ impl FileDropState {
     }
 
     fn flush(&mut self, delegate: &Delegate, webview: &WebView) -> bool {
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|lease| !lease.is_current())
+        {
+            *self = Self::default();
+            return false;
+        }
         if self.paths.is_empty() || webview.load_status() != LoadStatus::Complete {
             return false;
         }
         let dropped = std::mem::take(&mut self.paths);
         let extra_files = std::mem::take(&mut self.extra_files);
         let position = self.position.take();
+        self.document = None;
         if !delegate.is_active_page_origin(webview) {
             return false;
         }
@@ -870,6 +888,7 @@ struct Delegate {
     crash_dir: PathBuf,
     files: RefCell<FileAccessRegistry>,
     directory_watches: RefCell<crate::file_watch::DirectoryWatches>,
+    document: lifecycle::DocumentLifetime,
     tray: Option<Rc<TrayHandle>>,
     presentations: bool,
     tray_active: bool,
@@ -1109,19 +1128,43 @@ impl Delegate {
         Ok("queued".to_owned())
     }
 
+    fn revoke_document_access(&self) {
+        self.document.revoke();
+        self.files.borrow_mut().clear();
+        self.directory_watches.borrow_mut().clear();
+        self.window_messages.borrow_mut().revoke(self.window.id());
+        self.pending_async_tasks.borrow_mut().clear();
+        self.pending_async_bytes.set(0);
+        self.pending_captures.borrow_mut().clear();
+        self.pending_session_ops.borrow_mut().clear();
+        self.pending_child_windows.borrow_mut().clear();
+        self.dismiss_native_tooltip();
+        if self.lifecycle.current().is_some() {
+            self.lifecycle.deny();
+            self.waker.wake();
+        }
+    }
+
     fn spawn_async(
         &self,
-        call_id: u64,
-        job: impl FnOnce() -> Result<String, String> + Send + 'static,
+        call_id: AsyncCallId,
+        job: impl FnOnce(&lifecycle::DocumentLease) -> Result<String, String> + Send + 'static,
     ) -> Result<String, String> {
         let slot = self.async_workers.try_reserve()?;
         let waker = self.waker.clone();
         let target_window = self.window.id();
+        let document = self.document.lease();
         std::thread::Builder::new()
             .name("draconium-ipc".to_owned())
             .spawn(move || {
-                let result = job();
+                if !document.is_current() {
+                    return;
+                }
+                let result = job(&document);
                 drop(slot);
+                if !document.is_current() {
+                    return;
+                }
                 let (ok, payload) = match result {
                     Ok(payload) => (true, payload),
                     Err(error) => (false, error),
@@ -1318,7 +1361,7 @@ impl Delegate {
         &self,
         format: CaptureFormat,
         payload: &str,
-        call_id: Option<u64>,
+        call_id: Option<AsyncCallId>,
     ) -> Result<String, String> {
         let (default_name, ext) = match format {
             CaptureFormat::Png => ("capture.png", ".png"),
@@ -1367,7 +1410,7 @@ impl Delegate {
         &self,
         command: WindowCommand,
         payload: &str,
-        call_id: Option<u64>,
+        call_id: Option<AsyncCallId>,
         webview: &WebView,
     ) -> Result<String, String> {
         self.capabilities
@@ -1721,15 +1764,9 @@ impl Delegate {
                 let menu = crate::native_menu::Request::parse(payload)?;
                 let scale = self.window.scale_factor();
                 let size = self.window.inner_size();
-                if size.width == 0 || size.height == 0 {
-                    return Ok("null".to_owned());
-                }
-                let x = (f64::from(menu.x) * scale)
-                    .round()
-                    .min(f64::from(size.width - 1)) as i32;
-                let y = (f64::from(menu.y) * scale)
-                    .round()
-                    .min(f64::from(size.height - 1)) as i32;
+                let (x, y) = menu
+                    .client_anchor(scale, (size.width, size.height))
+                    .ok_or_else(|| "native menu anchor is outside the client area".to_owned())?;
                 let selected = embedder_ui::show_app_popup_menu(
                     hwnd,
                     x,
@@ -1746,6 +1783,7 @@ impl Delegate {
                 let extensions =
                     crate::json::json_get_string_array(payload, "extensions").unwrap_or_default();
                 let multiple = crate::json::json_get_bool(payload, "multiple").unwrap_or(false);
+                let document = self.document.lease();
                 let Some(paths) = embedder_ui::show_open_file_dialog(
                     hwnd,
                     &extensions,
@@ -1760,6 +1798,9 @@ impl Delegate {
                         "Select at most {} files at once.",
                         platform_services::MAX_CAPABILITY_TOKENS
                     ));
+                }
+                if !document.is_current() {
+                    return Err("cancelled".to_owned());
                 }
                 return Ok(self.files.borrow_mut().register_batch_json(&paths));
             }
@@ -1790,7 +1831,7 @@ impl Delegate {
                 if !payload.is_empty() {
                     return Err("directory watch paths must come from the picker".to_owned());
                 }
-                let scope = self.directory_watches.borrow().scope();
+                let document = self.document.lease();
                 let folder = embedder_ui::show_select_folder_dialog(
                     hwnd,
                     "監視するローカルフォルダを選択",
@@ -1799,7 +1840,7 @@ impl Delegate {
                 .ok_or_else(|| "cancelled".to_owned())?;
                 let path = crate::json::json_string(&folder.to_string_lossy());
                 let mut watches = self.directory_watches.borrow_mut();
-                if watches.scope() != scope {
+                if !document.is_current() {
                     return Err("directory watch request expired".to_owned());
                 }
                 let id = watches.start(folder)?;
@@ -2061,7 +2102,7 @@ impl Delegate {
 
     fn handle_window_command_async(
         &self,
-        call_id: u64,
+        call_id: AsyncCallId,
         command: WindowCommand,
         payload: &str,
         webview: &WebView,
@@ -2091,7 +2132,7 @@ impl Delegate {
                 };
                 let hwnd = hwnd_of(&self.window);
                 let non_interactive = self.non_interactive;
-                self.spawn_async(call_id, move || {
+                self.spawn_async(call_id, move |_| {
                     embedder_ui::show_select_folder_dialog(hwnd, &title, non_interactive)
                         .map(|folder| folder.to_string_lossy().into_owned())
                         .ok_or_else(|| "cancelled".to_owned())
@@ -2114,11 +2155,19 @@ impl Delegate {
                 let suggested = platform_services::sanitize_suggested_filename(&name);
                 let hwnd = hwnd_of(&self.window);
                 let non_interactive = self.non_interactive;
-                self.spawn_async(call_id, move || {
+                self.spawn_async(call_id, move |document| {
+                    if !document.is_current() || non_interactive {
+                        return Err("cancelled".to_owned());
+                    }
+                    let source = crate::transfer::open_source(&source)
+                        .map_err(|error| format!("Cannot open authorized file: {error}"))?;
+                    if !document.is_current() {
+                        return Err("cancelled".to_owned());
+                    }
                     let destination =
                         embedder_ui::show_save_file_dialog(hwnd, &suggested, &[], non_interactive)
                             .ok_or_else(|| "cancelled".to_owned())?;
-                    crate::transfer::copy_new_file(&source, &destination)
+                    crate::transfer::copy_new_file(source, &destination, || document.is_current())
                         .map_err(|error| format!("File copy failed: {error}"))?;
                     Ok(destination
                         .file_name()
@@ -2131,7 +2180,7 @@ impl Delegate {
                     return Err("暗号化データが大きすぎます".to_owned());
                 }
                 let text = payload.to_owned();
-                self.spawn_async(call_id, move || {
+                self.spawn_async(call_id, move |_| {
                     platform_services::dpapi_encrypt(text.as_bytes())
                         .map(|encrypted| platform_services::base64_encode(&encrypted))
                 })
@@ -2142,7 +2191,7 @@ impl Delegate {
                     return Err("暗号化データが大きすぎます".to_owned());
                 }
                 let encoded = payload.to_owned();
-                self.spawn_async(call_id, move || {
+                self.spawn_async(call_id, move |_| {
                     let ciphertext =
                         platform_services::base64_decode(&encoded, MAX_CAPABILITY_FILE_BYTES)?;
                     let plaintext = platform_services::dpapi_decrypt(&ciphertext)?;
@@ -2258,14 +2307,10 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
-        if status != LoadStatus::Complete && self.lifecycle.current().is_some() {
-            self.lifecycle.deny();
-            self.waker.wake();
-        }
-        if status == LoadStatus::Complete {
-            self.waker.wake();
-        } else {
-            self.window_messages.borrow_mut().revoke(self.window.id());
+        match status {
+            LoadStatus::Started | LoadStatus::Stopped => self.revoke_document_access(),
+            LoadStatus::Complete => self.waker.wake(),
+            LoadStatus::HeadParsed => {}
         }
     }
 
@@ -2284,9 +2329,8 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_crashed(&self, webview: WebView, reason: String, backtrace: Option<String>) {
-        self.window_messages.borrow_mut().revoke(self.window.id());
+        self.revoke_document_access();
         eprintln!("[webview crashed] {reason}");
-        self.directory_watches.borrow_mut().clear();
         if let Some(ref bt) = backtrace {
             eprintln!("{bt}");
         }
@@ -2304,12 +2348,10 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_closed(&self, _: WebView) {
-        self.window_messages.borrow_mut().revoke(self.window.id());
+        self.revoke_document_access();
         self.close_in_progress.set(false);
         self.close_started_at.set(None);
-        self.directory_watches.borrow_mut().clear();
         self.should_exit.set(true);
-        self.dismiss_native_tooltip();
         self.waker.wake();
     }
 
@@ -2341,9 +2383,8 @@ impl WebViewDelegate for Delegate {
             self.initial_file_dir.as_deref(),
             self.dev_origin.as_ref(),
         ) {
-            self.directory_watches.borrow_mut().clear();
+            self.revoke_document_access();
             request.allow();
-            self.dismiss_native_tooltip();
         } else {
             request.deny();
         }
@@ -2945,6 +2986,7 @@ fn process_individual_lifecycle(webview: &WebView, delegate: &Rc<Delegate>, serv
     match attempt.phase {
         LifecyclePhase::Allowed => {
             delegate.lifecycle.clear();
+            delegate.revoke_document_access();
             match attempt.action {
                 LifecycleAction::Close => delegate.should_exit.set(true),
                 LifecycleAction::HardReload => {
@@ -3004,6 +3046,7 @@ fn handle_async_lifecycle(state: &State) {
         } else if all_allowed {
             for (delegate, _) in views {
                 delegate.lifecycle.clear();
+                delegate.revoke_document_access();
             }
             primary.should_exit.set(true);
         }
@@ -3096,7 +3139,7 @@ fn dispatch_window_messages(state: &State) -> bool {
 fn deliver_async_reply(
     delegate: &Delegate,
     webview: &WebView,
-    call_id: u64,
+    call_id: AsyncCallId,
     ok: bool,
     payload: &str,
     is_json: bool,
@@ -3118,7 +3161,7 @@ fn deliver_async_reply(
 fn send_async_reply(
     waker: &Waker,
     target_window: WindowId,
-    call_id: u64,
+    call_id: AsyncCallId,
     ok: bool,
     payload: String,
     is_json: bool,
@@ -3340,6 +3383,7 @@ fn spawn_child_window(
         crash_dir: state.delegate.crash_dir.clone(),
         files: RefCell::new(FileAccessRegistry::new()),
         directory_watches: RefCell::default(),
+        document: lifecycle::DocumentLifetime::default(),
         tray: state.delegate.tray.clone(),
         presentations: false,
         tray_active: false,
@@ -3671,6 +3715,7 @@ impl ApplicationHandler<HostEvent> for App {
             crash_dir: config.crash_dir,
             files: RefCell::new(FileAccessRegistry::new()),
             directory_watches: RefCell::default(),
+            document: lifecycle::DocumentLifetime::default(),
             tray: tray.clone(),
             presentations: config.window.presentations,
             tray_active,
@@ -4043,7 +4088,14 @@ impl ApplicationHandler<HostEvent> for App {
             for (delegate, webview) in &targets {
                 let tasks = std::mem::take(&mut *delegate.pending_async_tasks.borrow_mut());
                 delegate.pending_async_bytes.set(0);
+                let document = delegate.document.lease();
                 for task in tasks {
+                    if !document.is_current()
+                        || delegate.should_exit.get()
+                        || !delegate.is_active_page_origin(webview)
+                    {
+                        break;
+                    }
                     ran_async = true;
                     match task {
                         PendingAsyncTask::App {
@@ -4129,9 +4181,14 @@ impl ApplicationHandler<HostEvent> for App {
         if let Some(state) = &mut self.state
             && !state.child_windows.is_empty()
         {
-            state
-                .child_windows
-                .retain(|c| !c.delegate.should_exit.get() && !c.delegate.exit_requested.get());
+            state.child_windows.retain(|child| {
+                let exiting =
+                    child.delegate.should_exit.get() || child.delegate.exit_requested.get();
+                if exiting {
+                    child.delegate.revoke_document_access();
+                }
+                !exiting
+            });
         }
         // Save the window position once a move burst settles.
         if let Some(state) = &self.state {
@@ -4167,6 +4224,12 @@ impl ApplicationHandler<HostEvent> for App {
             .as_ref()
             .is_some_and(|state| state.delegate.should_exit.get())
         {
+            if let Some(state) = &self.state {
+                state.delegate.revoke_document_access();
+                for child in &state.child_windows {
+                    child.delegate.revoke_document_access();
+                }
+            }
             if let (Some(runner), Some(state)) = (&mut self.self_test, &mut self.state)
                 && runner.kind == SelfTestKind::Workspace
             {
@@ -4254,6 +4317,7 @@ impl ApplicationHandler<HostEvent> for App {
                         if child.delegate.allow_async_close {
                             request_close(&child.webview, &child.delegate);
                         } else {
+                            child.delegate.revoke_document_access();
                             state.child_windows.remove(idx);
                         }
                     }
@@ -4647,14 +4711,14 @@ enum HostEvent {
     Tray(TrayAction),
     AsyncIpcReply {
         target_window: WindowId,
-        call_id: u64,
+        call_id: AsyncCallId,
         ok: bool,
         payload: String,
         is_json: bool,
     },
     CaptureFinished {
         target_window: WindowId,
-        call_id: Option<u64>,
+        call_id: Option<AsyncCallId>,
         event_json: String,
         reply_result: Result<String, String>,
     },

@@ -11,7 +11,6 @@ const MAX_WATCHES: usize = 8;
 /// a signaled bit, so the host does not queue paths, events, or worker tasks.
 #[derive(Default)]
 pub(crate) struct DirectoryWatches {
-    scope: u64,
     #[cfg(windows)]
     handles: BTreeMap<u64, win::ChangeNotification>,
     #[cfg(windows)]
@@ -92,12 +91,7 @@ impl DirectoryWatches {
         }
     }
 
-    pub(crate) fn scope(&self) -> u64 {
-        self.scope
-    }
-
     pub(crate) fn clear(&mut self) {
-        self.scope = self.scope.wrapping_add(1);
         #[cfg(windows)]
         self.handles.clear();
     }
@@ -105,7 +99,11 @@ impl DirectoryWatches {
 
 #[cfg(any(windows, test))]
 fn parse_id(value: &str) -> Result<u64, String> {
-    if value.is_empty() || value.len() > 20 || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if value.is_empty()
+        || value.len() > 20
+        || value.starts_with('0')
+        || !value.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err("invalid directory watch ID".to_owned());
     }
     value
@@ -222,9 +220,38 @@ mod tests {
     #[test]
     fn accepts_only_bounded_decimal_watch_ids() {
         assert_eq!(parse_id("42"), Ok(42));
-        for bad in ["", " 1", "1\n", "+1", "18446744073709551616"] {
+        assert_eq!(parse_id("18446744073709551615"), Ok(u64::MAX));
+        for bad in [
+            "",
+            "0",
+            "01",
+            " 1",
+            "1\n",
+            "+1",
+            "１",
+            "18446744073709551616",
+        ] {
             assert!(parse_id(bad).is_err());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_watch_limit_and_revocation() {
+        let folder = std::env::temp_dir();
+        let mut watches = DirectoryWatches::default();
+        let ids: Vec<_> = (0..MAX_WATCHES)
+            .map(|_| watches.start(folder.clone()).unwrap())
+            .collect();
+        assert!(watches.start(folder.clone()).is_err());
+        assert!(watches.poll(&ids[0]).is_ok());
+        assert!(watches.stop(&ids[0]).is_ok());
+        assert!(watches.poll(&ids[0]).is_err());
+        let next = watches.start(folder.clone()).unwrap();
+        assert!(!ids.contains(&next));
+        watches.clear();
+        assert!(watches.poll(&next).is_err());
+        assert_ne!(watches.start(folder).unwrap(), next);
     }
 
     #[cfg(not(windows))]
@@ -235,8 +262,6 @@ mod tests {
         assert!(watches.start(PathBuf::from("/tmp")).is_err());
         assert!(watches.poll("1").is_err());
         assert!(watches.stop("1").is_err());
-        let before = watches.scope();
         watches.clear();
-        assert_ne!(watches.scope(), before);
     }
 }

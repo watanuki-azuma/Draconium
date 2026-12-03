@@ -469,6 +469,51 @@ mod tests {
     }
 
     #[test]
+    fn draft_commands_follow_default_denial_and_child_attenuation() {
+        let parent = Capabilities::standard_desktop()
+            .with_directory_watch(true)
+            .with_large_file_transfer(true)
+            .with_native_menus(true)
+            .with_window_message_topics(["topic"]);
+        let child = parent.attenuate_for_child();
+        for (command, child_allowed) in [
+            ("file-copy-to", false),
+            ("directory-watch-start", false),
+            ("directory-watch-poll", false),
+            ("directory-watch-stop", false),
+            ("show-native-menu", true),
+            ("window-message-connect", true),
+            ("window-message-peers", true),
+            ("window-message-send", true),
+        ] {
+            assert!(
+                Capabilities::restricted()
+                    .check_window_command_name(command)
+                    .is_err()
+            );
+            assert!(
+                Capabilities::standard_desktop()
+                    .check_window_command_name(command)
+                    .is_err()
+            );
+            assert!(parent.check_window_command_name(command).is_ok());
+            assert_eq!(
+                child.check_window_command_name(command).is_ok(),
+                child_allowed
+            );
+        }
+        assert_eq!(
+            parent
+                .clone()
+                .with_file_dialogs(false)
+                .check_window_command_name("file-copy-to"),
+            Err("file_dialogs")
+        );
+        assert!(Capabilities::valid_window_message_topic(&"z".repeat(64)));
+        assert!(!Capabilities::valid_window_message_topic(&"z".repeat(65)));
+    }
+
+    #[test]
     fn single_command_builder_uses_the_whole_name() {
         let caps = Capabilities::restricted().with_app_command("save_note");
         assert!(caps.check_app_command("save_note").is_ok());

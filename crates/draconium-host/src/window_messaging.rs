@@ -192,4 +192,32 @@ mod tests {
             (2, 1, "select", "null")
         );
     }
+
+    #[test]
+    fn message_limit_counts_bytes_and_reconnecting_revokes_queued_messages() {
+        let (main, child) = (Rc::new(()), Rc::new(()));
+        let mut broker = Broker::new();
+        broker
+            .register(1, true, &main, MAIN, || Ok("main".to_owned()))
+            .unwrap();
+        broker
+            .register(2, false, &child, CHILD, || Ok("old".to_owned()))
+            .unwrap();
+
+        let json = format!("\"{}\"", "é".repeat((MAX_MESSAGE_BYTES - 2) / 2));
+        assert_eq!(json.len(), MAX_MESSAGE_BYTES);
+        assert!(broker.queue(1, MAIN, "old", "select", &json).is_ok());
+        assert_eq!(
+            broker.queue(1, MAIN, "old", "select", &(json + " ")),
+            Err("invalid_message_size")
+        );
+
+        let next = "33333333333333333333333333333333";
+        broker
+            .register(2, false, &child, next, || Ok("new".to_owned()))
+            .unwrap();
+        assert!(broker.pop().is_none());
+        assert!(broker.queue(2, CHILD, "main", "select", "null").is_err());
+        assert!(broker.queue(2, next, "main", "select", "null").is_ok());
+    }
 }

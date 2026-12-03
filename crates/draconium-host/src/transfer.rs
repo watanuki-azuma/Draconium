@@ -1,6 +1,6 @@
 //! Native-to-native transfer of a selected local file without renderer IPC.
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,7 +56,12 @@ fn is_local_regular(metadata: &Metadata) -> bool {
     true
 }
 
-fn open_source(path: &Path) -> io::Result<File> {
+pub(crate) struct TransferSource {
+    file: File,
+    size: u64,
+}
+
+pub(crate) fn open_source(path: &Path) -> io::Result<TransferSource> {
     if !is_local_regular(&fs::symlink_metadata(path)?) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -85,18 +90,39 @@ fn open_source(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(0x100 | 0x4); // O_NOFOLLOW | O_NONBLOCK
     }
-    options.open(path)
-}
-
-/// Stream an approved source to an approved destination. The final path is
-/// created only after a full copy and is never opened for writing.
-pub(crate) fn copy_new_file(source: &Path, destination: &Path) -> io::Result<()> {
-    let source = open_source(source)?;
-    let metadata = source.metadata()?;
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
     if !is_local_regular(&metadata) || metadata.len() > MAX_TRANSFER_BYTES {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "Source must be a supported regular file no larger than 64 GiB",
+        ));
+    }
+    Ok(TransferSource {
+        file,
+        size: metadata.len(),
+    })
+}
+
+/// Stream an approved source to an approved destination. The final path is
+/// created only after a full copy and is never opened for writing.
+pub(crate) fn copy_new_file(
+    source: TransferSource,
+    destination: &Path,
+    is_current_document: impl Fn() -> bool,
+) -> io::Result<()> {
+    let check_document = || {
+        if is_current_document() {
+            Ok(())
+        } else {
+            Err(io::Error::other("Transfer authorization expired"))
+        }
+    };
+    check_document()?;
+    if destination.file_name().is_none() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Invalid save destination",
         ));
     }
     let parent = destination
@@ -115,10 +141,19 @@ pub(crate) fn copy_new_file(source: &Path, destination: &Path) -> io::Result<()>
     }
 
     let (stage, mut output) = stage_in(parent)?;
-    // Copy at most the observed file length plus one byte to detect growth.
-    // io::copy streams with bounded memory and may use native copy acceleration.
-    let bytes = io::copy(&mut source.take(metadata.len() + 1), &mut output)?;
-    if bytes != metadata.len() {
+    let mut source_file = source.file.take(source.size + 1);
+    let mut buffer = [0; 64 * 1024];
+    let mut bytes = 0;
+    loop {
+        check_document()?;
+        let read = source_file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+        bytes += read as u64;
+    }
+    if bytes != source.size {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "Source changed length during transfer",
@@ -126,6 +161,7 @@ pub(crate) fn copy_new_file(source: &Path, destination: &Path) -> io::Result<()>
     }
     output.sync_all()?;
     drop(output);
+    check_document()?;
     // Unlike rename, hard_link fails when the destination exists. Never fall
     // back to an overwrite or publish an incomplete output.
     fs::hard_link(&stage.0, destination)
@@ -134,29 +170,104 @@ pub(crate) fn copy_new_file(source: &Path, destination: &Path) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
-    #[test]
-    fn copies_without_overwriting_and_cleans_up_staging() {
-        let base = std::env::temp_dir();
-        let dir = base.join(format!(
+    fn test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
             "draconium-transfer-test-{}-{}",
             std::process::id(),
             NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn copies_without_overwriting_and_cleans_up_staging() {
+        let dir = test_dir();
         let src = dir.join("source.bin");
         let dst = dir.join("destination.bin");
         fs::write(&src, vec![23; 1024 * 1024 + 1]).unwrap();
 
-        copy_new_file(&src, &dst).unwrap();
+        copy_new_file(open_source(&src).unwrap(), &dst, || true).unwrap();
         assert_eq!(fs::read(&src).unwrap(), fs::read(&dst).unwrap());
         fs::write(&src, b"new data").unwrap();
         assert_eq!(
-            copy_new_file(&src, &dst).unwrap_err().kind(),
+            copy_new_file(open_source(&src).unwrap(), &dst, || true)
+                .unwrap_err()
+                .kind(),
             ErrorKind::AlreadyExists
         );
         assert_eq!(fs::metadata(&dst).unwrap().len(), 1024 * 1024 + 1);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn revoked_and_changed_sources_do_not_publish_a_file() {
+        let dir = test_dir();
+        let src = dir.join("source.bin");
+        let dst = dir.join("destination.bin");
+        fs::write(&src, vec![23; 64 * 1024 + 1]).unwrap();
+
+        let checks = Cell::new(0);
+        let revoked = copy_new_file(open_source(&src).unwrap(), &dst, || {
+            checks.set(checks.get() + 1);
+            checks.get() <= 2
+        });
+        assert_eq!(checks.get(), 3);
+        assert!(revoked.is_err());
+        assert!(!dst.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let handle = open_source(&src).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&src)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert_eq!(
+            copy_new_file(handle, &dst, || true).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert!(!dst.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opens_regular_file_and_keeps_that_handle() {
+        let dir = test_dir();
+        let src = dir.join("source.bin");
+        let old = dir.join("old.bin");
+        let dst = dir.join("destination.bin");
+        let link = dir.join("link.bin");
+        fs::write(&src, b"original").unwrap();
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+        assert!(open_source(&link).is_err());
+        assert!(open_source(&dir).is_err());
+        let handle = open_source(&src).unwrap();
+        fs::rename(&src, &old).unwrap();
+        fs::write(&src, b"replaced").unwrap();
+        copy_new_file(handle, &dst, || true).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_size_limit_accepts_exactly_64_gib() {
+        let dir = test_dir();
+        let src = dir.join("sparse.bin");
+        let file = File::create(&src).unwrap();
+        for size in [MAX_TRANSFER_BYTES - 1, MAX_TRANSFER_BYTES] {
+            file.set_len(size).unwrap();
+            assert_eq!(open_source(&src).unwrap().size, size);
+        }
+        file.set_len(MAX_TRANSFER_BYTES + 1).unwrap();
+        assert!(matches!(open_source(&src), Err(error) if error.kind() == ErrorKind::InvalidInput));
         fs::remove_dir_all(dir).unwrap();
     }
 }

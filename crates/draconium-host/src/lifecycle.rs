@@ -2,11 +2,34 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, you can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// A revocable lifetime for work admitted by one WebView document.
+#[derive(Default)]
+pub(crate) struct DocumentLifetime(RefCell<Arc<()>>);
+
+impl DocumentLifetime {
+    pub(crate) fn lease(&self) -> DocumentLease {
+        DocumentLease(Arc::downgrade(&self.0.borrow()))
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.0.replace(Arc::new(()));
+    }
+}
+
+pub(crate) struct DocumentLease(Weak<()>);
+
+impl DocumentLease {
+    pub(crate) fn is_current(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -169,6 +192,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changing_documents_revokes_queued_and_worker_leases() {
+        let document = DocumentLifetime::default();
+        let queued = document.lease();
+        let worker = document.lease();
+        let other_view = DocumentLifetime::default();
+        let other = other_view.lease();
+        assert!(queued.is_current() && worker.is_current() && other.is_current());
+
+        document.revoke();
+        assert!(!queued.is_current() && !worker.is_current() && other.is_current());
+        let current = document.lease();
+        assert!(current.is_current());
+        drop(document);
+        assert!(!current.is_current());
+    }
+
+    #[test]
     fn duplicate_and_stale_attempts_cannot_change_a_new_request() {
         let now = Instant::now();
         let lifecycle = Lifecycle::default();
@@ -192,5 +232,20 @@ mod tests {
         lifecycle.deny();
         lifecycle.transition(second, Phase::Allowed, now);
         assert_eq!(lifecycle.current().unwrap().phase, Phase::Denied);
+    }
+
+    #[test]
+    fn only_a_result_before_the_deadline_can_approve() {
+        for (elapsed, expected) in [
+            (TIMEOUT - Duration::from_nanos(1), Phase::Allowed),
+            (TIMEOUT, Phase::Denied),
+            (TIMEOUT + Duration::from_nanos(1), Phase::Denied),
+        ] {
+            let now = Instant::now();
+            let lifecycle = Lifecycle::default();
+            let attempt = lifecycle.begin(Action::Quit, now).unwrap();
+            lifecycle.transition(attempt, Phase::Allowed, now + elapsed);
+            assert_eq!(lifecycle.current().unwrap().phase, expected);
+        }
     }
 }

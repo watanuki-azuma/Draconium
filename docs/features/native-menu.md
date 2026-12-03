@@ -32,7 +32,8 @@ canvas.addEventListener("contextmenu", async (event) => {
 
 The anchor is relative to the calling window's client area, in logical pixels
 (the same as viewport CSS pixels at default page zoom). The host scales it to
-the current window DPI. A keyboard shortcut can use the bounding rectangle of
+the current window DPI and requires the scaled anchor to stay inside the client area
+of a visible foreground window. A keyboard shortcut can use the bounding rectangle of
 the focussed element as the anchor instead.
 
 The promise resolves to `{ ok: true, data: string | null }` (selected item ID

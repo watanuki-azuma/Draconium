@@ -96,25 +96,10 @@ pub(crate) struct NativeTooltip {
 
 impl NativeTooltip {
     pub(crate) fn show(owner: isize, text: &str, scale: f64) -> Option<Self> {
-        if owner == 0 {
+        if owner == 0 || !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        let mut text: Vec<u16> = text
-            .chars()
-            .take(600)
-            .map(|c| match c {
-                '\r' | '\n' | '\t' => ' ',
-                c if c.is_control() => '\u{FFFD}',
-                c => c,
-            })
-            .collect::<String>()
-            .trim()
-            .encode_utf16()
-            .collect();
-        if text.is_empty() {
-            return None;
-        }
-        text.push(0);
+        let mut text = crate::embedder_ui::encode_tooltip_text(text)?;
         let scale = scale.clamp(0.5, 8.0);
         let mut cursor = Point::default();
         let mut bounds = Rect::default();
@@ -144,9 +129,8 @@ impl NativeTooltip {
                 return None;
             }
 
-            let x = i16::try_from(cursor.x.saturating_add((12.0 * scale).round() as i32)).ok()?;
-            let y = i16::try_from(cursor.y.saturating_add((20.0 * scale).round() as i32)).ok()?;
-            let position = (u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize;
+            let position =
+                crate::embedder_ui::tooltip_tracking_position(cursor.x, cursor.y, scale)?;
             let class: Vec<u16> = "tooltips_class32".encode_utf16().chain([0]).collect();
             let hwnd = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,

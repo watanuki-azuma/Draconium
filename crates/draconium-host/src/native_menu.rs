@@ -43,12 +43,21 @@ fn parse_bool(value: &str) -> Result<bool, &'static str> {
     }
 }
 
+pub(crate) fn is_native_label_character(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn label(value: &str) -> Result<String, &'static str> {
     if value.trim().is_empty()
         || value.chars().count() > MAX_LABEL_CHARS
-        || value.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
+        || !value.chars().all(is_native_label_character)
     {
         return Err("invalid native menu label");
     }
@@ -132,6 +141,19 @@ impl Request {
             entries: entries(&mut rows, 0, &mut 0, &mut HashSet::new())?,
         })
     }
+
+    pub(crate) fn client_anchor(&self, scale: f64, size: (u32, u32)) -> Option<(i32, i32)> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let x = (f64::from(self.x) * scale).round();
+        let y = (f64::from(self.y) * scale).round();
+        (x < f64::from(size.0)
+            && y < f64::from(size.1)
+            && x <= f64::from(i32::MAX)
+            && y <= f64::from(i32::MAX))
+        .then_some((x as i32, y as i32))
+    }
 }
 
 #[cfg(test)]
@@ -166,5 +188,23 @@ mod tests {
         }
         assert!(Request::parse(&format!("1\t1{}", "\n0\ts".repeat(65))).is_err());
         assert!(Request::parse(&"x".repeat(MAX_PAYLOAD_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn menu_limits_apply_at_the_boundary_and_after_scaling() {
+        let label = "界".repeat(MAX_LABEL_CHARS);
+        let id = "a".repeat(64);
+        let request = Request::parse(&format!("1000000\t2\n0\ti\t{id}\t1\t0\t{label}")).unwrap();
+        assert_eq!(
+            request.client_anchor(1.0, (1_000_001, 3)),
+            Some((1_000_000, 2))
+        );
+        assert_eq!(request.client_anchor(1.0, (1_000_000, 3)), None);
+        assert_eq!(request.client_anchor(f64::NAN, (u32::MAX, u32::MAX)), None);
+        assert_eq!(request.client_anchor(3_000.0, (u32::MAX, u32::MAX)), None);
+        assert!(Request::parse(&format!("0\t0\n0\ti\t{id}\t1\t0\t{label}界")).is_err());
+        assert!(Request::parse("0\t0\n0\ti\tid\t1\t0\tA\u{202e}B").is_err());
+        assert!(Request::parse(&format!("0\t0{}", "\n0\ts".repeat(MAX_ENTRIES))).is_ok());
+        assert!(Request::parse("0\t0\n0\tm\t1\tA\n1\tm\t1\tB\n2\tm\t1\tC\n3\ts").is_ok());
     }
 }

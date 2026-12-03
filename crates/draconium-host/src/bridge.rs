@@ -388,6 +388,42 @@ pub fn sanitize_window_title(raw: &str, fallback: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsyncCallId {
+    document: u128,
+    sequence: u32,
+}
+
+impl AsyncCallId {
+    const MAX_SEQUENCE: u32 = 0x100000;
+
+    fn parse(value: &str) -> Option<Self> {
+        let (document, sequence) = value.split_once('.')?;
+        if document.len() != 32
+            || !document
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || sequence.is_empty()
+            || sequence.len() > 7
+            || sequence.starts_with('0')
+            || !sequence.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let sequence = sequence.parse().ok()?;
+        (sequence <= Self::MAX_SEQUENCE).then_some(Self {
+            document: u128::from_str_radix(document, 16).ok()?,
+            sequence,
+        })
+    }
+}
+
+impl std::fmt::Display for AsyncCallId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}.{}", self.document, self.sequence)
+    }
+}
+
 /// Classification of an incoming `SimpleDialog::Prompt` command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeCommand<'a> {
@@ -395,11 +431,14 @@ pub enum BridgeCommand<'a> {
     Window(WindowCommand),
     /// Authenticated non-blocking async host window/platform command.
     WindowAsync {
-        call_id: u64,
+        call_id: AsyncCallId,
         command: WindowCommand,
     },
     /// Authenticated non-blocking async application command.
-    AppAsync { call_id: u64, command: &'a str },
+    AppAsync {
+        call_id: AsyncCallId,
+        command: &'a str,
+    },
     /// Unauthenticated or unknown privileged command — must be rejected and
     /// never forwarded to the application handler.
     Rejected(String),
@@ -601,12 +640,9 @@ pub fn classify_command<'a>(raw_message: &'a str, session_token: &str) -> Bridge
                     "不正な非同期ウィンドウコマンド形式です".to_owned(),
                 );
             };
-            let Ok(call_id) = id_str.parse::<u64>() else {
+            let Some(call_id) = AsyncCallId::parse(id_str) else {
                 return BridgeCommand::Rejected("非同期 call_id が不正です".to_owned());
             };
-            if call_id == 0 {
-                return BridgeCommand::Rejected("非同期 call_id に 0 は指定できません".to_owned());
-            }
             return match parse_window_command_name(cmd_name) {
                 Some(command) => BridgeCommand::WindowAsync { call_id, command },
                 None => {
@@ -618,10 +654,10 @@ pub fn classify_command<'a>(raw_message: &'a str, session_token: &str) -> Bridge
             let Some((id_str, app_cmd)) = app_async.split_once(':') else {
                 return BridgeCommand::Rejected("不正な非同期アプリコマンド形式です".to_owned());
             };
-            let Ok(call_id) = id_str.parse::<u64>() else {
+            let Some(call_id) = AsyncCallId::parse(id_str) else {
                 return BridgeCommand::Rejected("非同期 call_id が不正です".to_owned());
             };
-            if call_id == 0 || app_cmd.is_empty() || app_cmd.starts_with("dn-") {
+            if app_cmd.is_empty() || app_cmd.starts_with("dn-") {
                 return BridgeCommand::Rejected("不正な非同期アプリコマンド指定です".to_owned());
             }
             return BridgeCommand::AppAsync {
@@ -1279,11 +1315,12 @@ pub const PRELOAD_SCRIPT: &str = r#"
   const nativePrompt = window.prompt.bind(window);
   const listeners = new Map();
   const pendingAsync = new Map();
-  // Keep replies from a previous document from matching a new page's calls.
-  const asyncScope = new Uint32Array(1);
-  window.crypto.getRandomValues(asyncScope);
-  const firstAsyncId = asyncScope[0] * 0x100000 + 1;
-  let nextAsyncId = firstAsyncId;
+  // Use the same document scope for replies and directed messages.
+  const documentScope = Array.from(
+    window.crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, "0"),
+  ).join("");
+  let nextAsyncId = 1;
 
   function parseReply(raw) {
     if (typeof raw !== "string") return { ok: false, error: "cancelled" };
@@ -1319,14 +1356,27 @@ pub const PRELOAD_SCRIPT: &str = r#"
     if (cmd.startsWith("dn-")) {
       return Promise.resolve({ ok: false, error: "特権コマンドは window.Draconium API 経由で呼んでください" });
     }
-    if (nextAsyncId - firstAsyncId >= 0x100000) {
+    return callAsync("dn-app-async:", cmd, payload, false);
+  }
+
+  function callHostWindowAsync(name, payload, parseJson) {
+    return callAsync("dn-window-async:", name, payload, parseJson);
+  }
+
+  function callAsync(prefix, name, payload, parseJson) {
+    if (nextAsyncId > 0x100000 || pendingAsync.size >= 32) {
       return Promise.resolve({ ok: false, error: "非同期要求の回数上限に達しました" });
     }
-    const callId = nextAsyncId++;
+    const callId = documentScope + "." + nextAsyncId++;
     return new Promise((resolve) => {
-      pendingAsync.set(callId, { resolve, parseJson: false });
-      const tagged = "dn-tok:" + SESSION_TOKEN + ":dn-app-async:" + callId + ":" + cmd;
-      const syncAck = parseReply(nativePrompt(tagged, payload == null ? "" : String(payload)));
+      pendingAsync.set(callId, { resolve, parseJson: Boolean(parseJson) });
+      const tagged = "dn-tok:" + SESSION_TOKEN + ":" + prefix + callId + ":" + name;
+      let syncAck;
+      try {
+        syncAck = parseReply(nativePrompt(tagged, payload == null ? "" : String(payload)));
+      } catch (_) {
+        syncAck = { ok: false, error: "ホスト応答なし" };
+      }
       if (!syncAck.ok) {
         pendingAsync.delete(callId);
         resolve(syncAck);
@@ -1334,21 +1384,11 @@ pub const PRELOAD_SCRIPT: &str = r#"
     });
   }
 
-  function callHostWindowAsync(name, payload, parseJson) {
-    if (nextAsyncId - firstAsyncId >= 0x100000) {
-      return Promise.resolve({ ok: false, error: "非同期要求の回数上限に達しました" });
-    }
-    const callId = nextAsyncId++;
-    return new Promise((resolve) => {
-      pendingAsync.set(callId, { resolve, parseJson: Boolean(parseJson) });
-      const tagged = "dn-tok:" + SESSION_TOKEN + ":dn-window-async:" + callId + ":" + name;
-      const syncAck = parseReply(nativePrompt(tagged, payload == null ? "" : String(payload)));
-      if (!syncAck.ok) {
-        pendingAsync.delete(callId);
-        resolve(syncAck);
-      }
-    });
-  }
+  window.addEventListener("pagehide", () => {
+    const abandoned = [...pendingAsync.values()];
+    pendingAsync.clear();
+    for (const { resolve } of abandoned) resolve({ ok: false, error: "cancelled" });
+  });
 
   const resolveAsyncFn = (callId, ok, payload, isJson) => {
     const entry = pendingAsync.get(callId);
@@ -1417,14 +1457,10 @@ pub const PRELOAD_SCRIPT: &str = r#"
     enumerable: false,
   });
 
-  const windowMessageScope = Array.from(
-    window.crypto.getRandomValues(new Uint8Array(16)),
-    byte => byte.toString(16).padStart(2, "0"),
-  ).join("");
   const windowMessageListeners = new Set();
   Object.defineProperty(window, "__draconiumReceiveWindowMessage", {
     value(scope, from, topic, json) {
-      if (scope !== windowMessageScope) return;
+      if (scope !== documentScope) return;
       let data;
       try { data = JSON.parse(json); } catch (_) { return; }
       for (const listener of [...windowMessageListeners]) {
@@ -1437,8 +1473,8 @@ pub const PRELOAD_SCRIPT: &str = r#"
   });
 
   const windowMessagingApi = Object.freeze({
-    connect() { return callHostWindow("window-message-connect", windowMessageScope); },
-    peers() { return parseJsonReply(callHostWindow("window-message-peers", windowMessageScope)); },
+    connect() { return callHostWindow("window-message-connect", documentScope); },
+    peers() { return parseJsonReply(callHostWindow("window-message-peers", documentScope)); },
     send(peer, topic, data) {
       if (typeof peer !== "string" || !/^[0-9a-f]{32}$/.test(peer)) {
         return { ok: false, error: "invalid_window_message_peer" };
@@ -1456,7 +1492,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
       if (json.length > 16 * 1024) {
         return { ok: false, error: "invalid_message_size" };
       }
-      return callHostWindow("window-message-send", [windowMessageScope, peer, topic, json].join("\n"));
+      return callHostWindow("window-message-send", [documentScope, peer, topic, json].join("\n"));
     },
     onMessage(listener) {
       if (typeof listener !== "function") return () => {};
@@ -1912,9 +1948,14 @@ pub fn dispatch_script(event: &str, data_json: &str) -> String {
 
 /// Build the script that resolves a pending `Draconium.invokeAsync` /
 /// `*Async` Promise in the preload bridge.
-pub fn resolve_async_script(call_id: u64, ok: bool, payload: &str, is_json: bool) -> String {
+pub fn resolve_async_script(
+    call_id: AsyncCallId,
+    ok: bool,
+    payload: &str,
+    is_json: bool,
+) -> String {
     format!(
-        "window.__draconiumResolveAsync && window.__draconiumResolveAsync({call_id}, {ok}, {}, {is_json});",
+        "window.__draconiumResolveAsync && window.__draconiumResolveAsync(\"{call_id}\", {ok}, {}, {is_json});",
         js_string_literal(payload),
     )
 }
@@ -1924,7 +1965,7 @@ pub fn resolve_async_script(call_id: u64, ok: bool, payload: &str, is_json: bool
 /// before invoking the resolver callback with sensitive reply payloads.
 pub fn resolve_async_script_for_origin(
     initial_url: &str,
-    call_id: u64,
+    call_id: AsyncCallId,
     ok: bool,
     payload: &str,
     is_json: bool,
@@ -1971,6 +2012,28 @@ pub fn dispatch_script_for_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DOCUMENT: &str = "0123456789abcdef0123456789abcdef";
+
+    fn test_call(sequence: u32) -> AsyncCallId {
+        AsyncCallId::parse(&format!("{DOCUMENT}.{sequence}")).unwrap()
+    }
+
+    #[test]
+    fn async_call_id_requires_a_canonical_document_and_bounded_sequence() {
+        for n in [1, AsyncCallId::MAX_SEQUENCE] {
+            let wire = format!("{DOCUMENT}.{n}");
+            assert_eq!(AsyncCallId::parse(&wire).unwrap().to_string(), wire);
+        }
+        for sequence in [
+            "0", "01", "-1", "+1", "1.0", "１", "1048577", "12345678", "",
+        ] {
+            assert!(AsyncCallId::parse(&format!("{DOCUMENT}.{sequence}")).is_none());
+        }
+        for document in [&DOCUMENT[1..], "", "0123456789ABCDEF0123456789ABCDEF"] {
+            assert!(AsyncCallId::parse(&format!("{document}.1")).is_none());
+        }
+    }
 
     #[test]
     fn window_commands_parse() {
@@ -2171,26 +2234,26 @@ mod tests {
             BridgeCommand::Window(WindowCommand::ZoomIn)
         );
 
-        let valid_win_async = format!("dn-tok:{token}:dn-window-async:42:capture-png");
+        let valid_win_async = format!("dn-tok:{token}:dn-window-async:{DOCUMENT}.42:capture-png");
         assert_eq!(
             classify_command(&valid_win_async, &token),
             BridgeCommand::WindowAsync {
-                call_id: 42,
+                call_id: test_call(42),
                 command: WindowCommand::CapturePng,
             }
         );
 
-        let valid_app_async = format!("dn-tok:{token}:dn-app-async:7:load_state");
+        let valid_app_async = format!("dn-tok:{token}:dn-app-async:{DOCUMENT}.7:load_state");
         assert_eq!(
             classify_command(&valid_app_async, &token),
             BridgeCommand::AppAsync {
-                call_id: 7,
+                call_id: test_call(7),
                 command: "load_state",
             }
         );
 
         // Zero call_id or unauthenticated async commands must be rejected.
-        let zero_async = format!("dn-tok:{token}:dn-app-async:0:load");
+        let zero_async = format!("dn-tok:{token}:dn-app-async:{DOCUMENT}.0:load");
         assert!(matches!(
             classify_command(&zero_async, &token),
             BridgeCommand::Rejected(_)
@@ -2328,9 +2391,9 @@ mod tests {
         assert!(script.contains("\"window-moved\""));
         assert!(script.contains("JSON.parse"));
 
-        let async_script = resolve_async_script(9, true, "{\"ok\":1}", true);
+        let async_script = resolve_async_script(test_call(9), true, "{\"ok\":1}", true);
         assert!(async_script.starts_with("window.__draconiumResolveAsync"));
-        assert!(async_script.contains("9, true,"));
+        assert!(async_script.contains(&format!(r#""{DOCUMENT}.9", true,"#)));
     }
 
     #[test]
@@ -2514,15 +2577,20 @@ mod tests {
         assert!(unix_preload.contains("\"/tmp/dir-%FF/\""));
         let async_guarded = resolve_async_script_for_origin(
             "dn://app/workspace.html",
-            7,
+            test_call(7),
             true,
             "{\"secret\":1}",
             true,
         )
         .unwrap();
-        assert!(async_guarded.contains("__draconiumResolveAsync(7, true,"));
+        assert!(
+            async_guarded.contains(&format!(r#"__draconiumResolveAsync("{DOCUMENT}.7", true,"#))
+        );
         assert!(async_guarded.contains("dn:\\/\\/app"));
-        assert!(resolve_async_script_for_origin("about:blank", 7, true, "x", false).is_none());
+        assert!(
+            resolve_async_script_for_origin("about:blank", test_call(7), true, "x", false)
+                .is_none()
+        );
         assert!(dispatch_script_for_origin("about:blank", "capture-saved", "{}").is_none());
         assert!(allows_child_window_url(
             "dn://app/child.html",
