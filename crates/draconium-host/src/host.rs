@@ -49,6 +49,9 @@ use crate::platform_services::{
 use crate::tray::{TrayAction, TrayConfig, TrayHandle};
 use crate::window_state;
 
+#[path = "window_messaging.rs"]
+mod window_messaging;
+
 const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -876,6 +879,9 @@ struct Delegate {
     pending_page_events: RefCell<VecDeque<PageEvent>>,
     async_workers: AsyncWorkers,
     cached_site_data_json: RefCell<String>,
+    window_messages: Rc<RefCell<window_messaging::Broker<WindowId>>>,
+    window_message_lifetime: Rc<()>,
+    window_message_primary: bool,
 }
 
 const MIN_SET_WINDOW_SIZE: window_state::LogicalSize = window_state::LogicalSize::new(200, 120);
@@ -1150,6 +1156,78 @@ impl Delegate {
             })
     }
 
+    fn accepts_window_messages(&self, webview: &WebView) -> bool {
+        webview.load_status() == LoadStatus::Complete
+            && webview.url().is_some()
+            && self.is_active_page_origin(webview)
+            && !self.close_in_progress.get()
+            && !self.should_exit.get()
+            && !self.exit_requested.get()
+            && !self.reload_requested.get()
+            && !self.hard_reload_requested.get()
+            && !self.reload_in_progress.get()
+    }
+
+    fn handle_window_message(
+        &self,
+        command: WindowCommand,
+        payload: &str,
+        webview: &WebView,
+    ) -> Result<String, String> {
+        if !self.accepts_window_messages(webview) {
+            return Err("window_message_document_not_ready".to_owned());
+        }
+        let window = self.window.id();
+        let mut broker = self.window_messages.borrow_mut();
+        match command {
+            WindowCommand::WindowMessageConnect => broker
+                .register(
+                    window,
+                    self.window_message_primary,
+                    &self.window_message_lifetime,
+                    payload,
+                    bridge::generate_session_token,
+                )
+                .map_err(str::to_owned),
+            WindowCommand::WindowMessagePeers => {
+                let from = broker
+                    .source(window, payload)
+                    .ok_or("window_message_not_connected")?;
+                let peers = broker
+                    .peers(from)
+                    .map(|peer| {
+                        let role = if peer.primary { "primary" } else { "child" };
+                        format!(
+                            r#"{{"id":{},"role":"{role}"}}"#,
+                            crate::json::json_string(&peer.id)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Ok(format!("[{}]", peers.join(",")))
+            }
+            WindowCommand::WindowMessageSend => {
+                if payload.len() > window_messaging::MAX_MESSAGE_BYTES + 131 {
+                    return Err("invalid_message_size".to_owned());
+                }
+                let mut parts = payload.splitn(4, '\n');
+                let (Some(scope), Some(peer), Some(topic), Some(json)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err("invalid_window_message".to_owned());
+                };
+                if !window_messaging::valid_scope(peer)
+                    || !self.capabilities.permits_window_message_topic(topic)
+                {
+                    return Err("window_message_not_permitted".to_owned());
+                }
+                broker.queue(window, scope, peer, topic, json)?;
+                self.waker.wake();
+                Ok("queued".to_owned())
+            }
+            _ => Err("invalid_window_message_command".to_owned()),
+        }
+    }
+
     fn flush_pending_move(&self, force: bool) {
         let Some((position, at)) = self.pending_move.get() else {
             return;
@@ -1246,6 +1324,11 @@ impl Delegate {
             .check_window_command_name(command.as_str())?;
         let hwnd = hwnd_of(&self.window);
         match command {
+            WindowCommand::WindowMessageConnect
+            | WindowCommand::WindowMessagePeers
+            | WindowCommand::WindowMessageSend => {
+                return self.handle_window_message(command, payload, webview);
+            }
             WindowCommand::Drag => {
                 // `drag_window` is only reliable while the primary button
                 // press that asked for the drag is still held.
@@ -2025,6 +2108,8 @@ impl WebViewDelegate for Delegate {
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
         if status == LoadStatus::Complete {
             self.waker.wake();
+        } else {
+            self.window_messages.borrow_mut().revoke(self.window.id());
         }
     }
 
@@ -2043,6 +2128,7 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_crashed(&self, webview: WebView, reason: String, backtrace: Option<String>) {
+        self.window_messages.borrow_mut().revoke(self.window.id());
         eprintln!("[webview crashed] {reason}");
         if let Some(ref bt) = backtrace {
             eprintln!("{bt}");
@@ -2061,6 +2147,7 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_closed(&self, _: WebView) {
+        self.window_messages.borrow_mut().revoke(self.window.id());
         self.close_in_progress.set(false);
         self.close_started_at.set(None);
         self.should_exit.set(true);
@@ -2563,6 +2650,60 @@ fn target_delegate_and_webview(
     }
 }
 
+fn dispatch_window_messages(state: &State) -> bool {
+    let broker = &state.delegate.window_messages;
+    let mut dispatched = false;
+    loop {
+        let Some(message) = broker.borrow_mut().pop() else {
+            return dispatched;
+        };
+        let Some((sender, source)) = target_delegate_and_webview(state, message.from.window) else {
+            continue;
+        };
+        let Some((recipient, target)) = target_delegate_and_webview(state, message.to.window)
+        else {
+            continue;
+        };
+        if !sender.accepts_window_messages(source)
+            || !recipient.accepts_window_messages(target)
+            || !sender
+                .capabilities
+                .permits_window_message_topic(&message.topic)
+            || !recipient
+                .capabilities
+                .permits_window_message_topic(&message.topic)
+        {
+            continue;
+        }
+        // Both endpoints must remain inside the app's primary trust root.
+        let root = &state.delegate;
+        let in_root = |webview: &WebView| {
+            webview.url().is_some_and(|url| {
+                bridge::allows_navigation_for_origin_with_fs(
+                    url.as_str(),
+                    root.initial_url.as_str(),
+                    root.initial_file_dir.as_deref(),
+                    root.dev_origin.as_ref(),
+                )
+            })
+        };
+        if !in_root(source) || !in_root(target) {
+            continue;
+        }
+        let Some(script) = bridge::window_message_script(
+            recipient.initial_url.as_str(),
+            &message.to.scope,
+            &message.from.id,
+            &message.topic,
+            &message.json,
+        ) else {
+            continue;
+        };
+        target.evaluate_javascript(script, |_| {});
+        dispatched = true;
+    }
+}
+
 fn deliver_async_reply(
     delegate: &Delegate,
     webview: &WebView,
@@ -2843,6 +2984,9 @@ fn spawn_child_window(
         pending_page_events: RefCell::new(VecDeque::new()),
         async_workers: state.delegate.async_workers.clone(),
         cached_site_data_json: RefCell::new("[]".to_owned()),
+        window_messages: state.delegate.window_messages.clone(),
+        window_message_lifetime: Rc::new(()),
+        window_message_primary: false,
     });
 
     let scale = Scale::new(window.scale_factor() as f32);
@@ -3169,6 +3313,9 @@ impl ApplicationHandler<HostEvent> for App {
             pending_page_events: RefCell::new(initial_page_events),
             async_workers: AsyncWorkers::default(),
             cached_site_data_json: RefCell::new("[]".to_owned()),
+            window_messages: Rc::new(RefCell::new(window_messaging::Broker::new())),
+            window_message_lifetime: Rc::new(()),
+            window_message_primary: true,
         });
         let webview = WebViewBuilder::new(&servo, rendering_context.clone())
             .url(config.url)
@@ -3541,6 +3688,11 @@ impl ApplicationHandler<HostEvent> for App {
             if ran_async {
                 state.servo.spin_event_loop();
             }
+        }
+        if let Some(state) = &self.state
+            && dispatch_window_messages(state)
+        {
+            state.servo.spin_event_loop();
         }
         // Background push events (e.g. host file watchers or periodic feeds).
         if let Some(state) = &mut self.state

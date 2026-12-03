@@ -285,6 +285,9 @@ pub enum WindowCommand {
     SessionClearCache,
     /// Open a secondary child window (`WebViewBuilder::new`) with attenuated capabilities.
     OpenChildWindow,
+    WindowMessageConnect,
+    WindowMessagePeers,
+    WindowMessageSend,
 }
 
 impl WindowCommand {
@@ -351,6 +354,9 @@ impl WindowCommand {
             Self::SessionClearCookies => "session-clear-cookies",
             Self::SessionClearCache => "session-clear-cache",
             Self::OpenChildWindow => "open-child-window",
+            Self::WindowMessageConnect => "window-message-connect",
+            Self::WindowMessagePeers => "window-message-peers",
+            Self::WindowMessageSend => "window-message-send",
         }
     }
 }
@@ -553,6 +559,9 @@ fn parse_window_command_name(name: &str) -> Option<WindowCommand> {
         "session-clear-cookies" => Some(WindowCommand::SessionClearCookies),
         "session-clear-cache" => Some(WindowCommand::SessionClearCache),
         "open-child-window" => Some(WindowCommand::OpenChildWindow),
+        "window-message-connect" => Some(WindowCommand::WindowMessageConnect),
+        "window-message-peers" => Some(WindowCommand::WindowMessagePeers),
+        "window-message-send" => Some(WindowCommand::WindowMessageSend),
         _ => None,
     }
 }
@@ -1399,6 +1408,54 @@ pub const PRELOAD_SCRIPT: &str = r#"
     enumerable: false,
   });
 
+  const windowMessageScope = Array.from(
+    window.crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, "0"),
+  ).join("");
+  const windowMessageListeners = new Set();
+  Object.defineProperty(window, "__draconiumReceiveWindowMessage", {
+    value(scope, from, topic, json) {
+      if (scope !== windowMessageScope) return;
+      let data;
+      try { data = JSON.parse(json); } catch (_) { return; }
+      for (const listener of [...windowMessageListeners]) {
+        try { listener({ from, topic, data }); } catch (error) { console.error(error); }
+      }
+    },
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+
+  const windowMessagingApi = Object.freeze({
+    connect() { return callHostWindow("window-message-connect", windowMessageScope); },
+    peers() { return parseJsonReply(callHostWindow("window-message-peers", windowMessageScope)); },
+    send(peer, topic, data) {
+      if (typeof peer !== "string" || !/^[0-9a-f]{32}$/.test(peer)) {
+        return { ok: false, error: "invalid_window_message_peer" };
+      }
+      if (typeof topic !== "string" || !/^[A-Za-z0-9._:-]{1,64}$/.test(topic)) {
+        return { ok: false, error: "invalid_window_message_topic" };
+      }
+      let json;
+      try { json = JSON.stringify(data); } catch (_) {
+        return { ok: false, error: "window_message_data_must_be_json" };
+      }
+      if (typeof json !== "string") {
+        return { ok: false, error: "window_message_data_must_be_json" };
+      }
+      if (json.length > 16 * 1024) {
+        return { ok: false, error: "invalid_message_size" };
+      }
+      return callHostWindow("window-message-send", [windowMessageScope, peer, topic, json].join("\n"));
+    },
+    onMessage(listener) {
+      if (typeof listener !== "function") return () => {};
+      windowMessageListeners.add(listener);
+      return () => windowMessageListeners.delete(listener);
+    },
+  });
+
   function childWindowPayload(options) {
     const opts = typeof options === "string" ? { url: options } : (options || {});
     return JSON.stringify({
@@ -1653,6 +1710,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
     clipboard: clipboardApi,
     autostart: autostartApi,
     protocolClient: protocolClientApi,
+    windowMessaging: windowMessagingApi,
     session: sessionApi,
   });
 
@@ -1895,6 +1953,25 @@ pub fn resolve_async_script_for_origin(
     let call = resolve_async_script(call_id, ok, payload, is_json);
     Some(format!(
         "(() => {{\n  if (!({guard_expr})) return;\n  {call}\n}})();"
+    ))
+}
+
+/// Dispatch only to the registered document, even if the WebView navigated
+/// within its origin between the native routing check and JS evaluation.
+pub fn window_message_script(
+    initial_url: &str,
+    document_scope: &str,
+    sender: &str,
+    topic: &str,
+    json: &str,
+) -> Option<String> {
+    let guard = origin_js_guard(initial_url)?;
+    Some(format!(
+        "(() => {{ if (!({guard})) return; window.__draconiumReceiveWindowMessage?.({}, {}, {}, {}); }})();",
+        js_string_literal(document_scope),
+        js_string_literal(sender),
+        js_string_literal(topic),
+        js_string_literal(json),
     ))
 }
 

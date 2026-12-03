@@ -40,6 +40,7 @@ pub enum Capability {
     ProtocolClient,
     SiteData,
     ChildWindows,
+    WindowMessaging,
 }
 
 impl Capability {
@@ -59,6 +60,7 @@ impl Capability {
             Self::ProtocolClient => "protocol_client",
             Self::SiteData => "site_data",
             Self::ChildWindows => "child_windows",
+            Self::WindowMessaging => "window_messaging",
         }
     }
 }
@@ -82,6 +84,8 @@ pub struct Capabilities {
     pub allow_protocol_client: bool,
     pub allow_site_data: bool,
     pub allow_child_windows: bool,
+    /// Topics available to explicitly connected primary and child pages.
+    pub window_message_topics: Vec<String>,
     pub allowed_app_commands: AllowedAppCommands,
 }
 
@@ -105,6 +109,7 @@ impl Capabilities {
             allow_protocol_client: false,
             allow_site_data: false,
             allow_child_windows: false,
+            window_message_topics: Vec::new(),
             allowed_app_commands: AllowedAppCommands::None,
         }
     }
@@ -132,6 +137,7 @@ impl Capabilities {
             allow_protocol_client: false,
             allow_site_data: false,
             allow_child_windows: true,
+            window_message_topics: Vec::new(),
             allowed_app_commands: AllowedAppCommands::None,
         }
     }
@@ -231,6 +237,40 @@ impl Capabilities {
         self
     }
 
+    /// Enable explicitly named JSON message topics between a primary page and its children.
+    pub fn with_window_message_topics<I, S>(mut self, topics: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.window_message_topics = topics
+            .into_iter()
+            .filter_map(|topic| {
+                let topic = topic.as_ref();
+                Self::valid_window_message_topic(topic).then(|| topic.to_owned())
+            })
+            .collect();
+        self.window_message_topics.sort_unstable();
+        self.window_message_topics.dedup();
+        self
+    }
+
+    pub(crate) fn valid_window_message_topic(topic: &str) -> bool {
+        !topic.is_empty()
+            && topic.len() <= 64
+            && topic
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    }
+
+    pub(crate) fn permits_window_message_topic(&self, topic: &str) -> bool {
+        Self::valid_window_message_topic(topic)
+            && self
+                .window_message_topics
+                .iter()
+                .any(|allowed| allowed == topic)
+    }
+
     /// Produce an attenuated capability set for child windows (`window.open`
     /// or `Draconium.window.openChild`), stripping sensitive OS persistence,
     /// DPAPI, registry, file-picker, clipboard, and app-command privileges.
@@ -252,6 +292,7 @@ impl Capabilities {
             allow_protocol_client: false,
             allow_site_data: false,
             allow_child_windows: false,
+            window_message_topics: self.window_message_topics.clone(),
             allowed_app_commands: AllowedAppCommands::None,
         }
     }
@@ -273,6 +314,7 @@ impl Capabilities {
             Capability::ProtocolClient => self.allow_protocol_client,
             Capability::SiteData => self.allow_site_data,
             Capability::ChildWindows => self.allow_child_windows,
+            Capability::WindowMessaging => !self.window_message_topics.is_empty(),
         };
         if allowed { Ok(()) } else { Err(cap.as_str()) }
     }
@@ -325,6 +367,9 @@ impl Capabilities {
             | "session-clear-cookies"
             | "session-clear-cache" => self.check(Capability::SiteData),
             "open-child-window" => self.check(Capability::ChildWindows),
+            "window-message-connect" | "window-message-peers" | "window-message-send" => {
+                self.check(Capability::WindowMessaging)
+            }
             _ => Err("unknown_window_command"),
         }
     }
@@ -352,6 +397,29 @@ impl Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_message_topics_are_opt_in_and_exact() {
+        assert_eq!(
+            Capabilities::standard_desktop().check_window_command_name("window-message-send"),
+            Err("window_messaging")
+        );
+        let parent = Capabilities::restricted().with_window_message_topics([
+            "inspect.ready",
+            "inspect.ready",
+            "invalid topic",
+        ]);
+        for caps in [&parent, &parent.attenuate_for_child()] {
+            assert!(
+                caps.check_window_command_name("window-message-connect")
+                    .is_ok()
+            );
+            assert!(caps.permits_window_message_topic("inspect.ready"));
+            assert!(!caps.permits_window_message_topic("inspect"));
+            assert!(!caps.permits_window_message_topic("invalid topic"));
+            assert_eq!(caps.window_message_topics.len(), 1);
+        }
+    }
 
     #[test]
     fn single_command_builder_uses_the_whole_name() {
