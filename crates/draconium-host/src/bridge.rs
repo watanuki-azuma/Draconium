@@ -240,6 +240,10 @@ pub enum WindowCommand {
     SafeStorageEncrypt,
     /// Decrypt base64 ciphertext with Windows DPAPI (`safeStorage.decrypt`).
     SafeStorageDecrypt,
+    /// Pick a folder and begin a capability-scoped local directory watch.
+    DirectoryWatchStart,
+    DirectoryWatchPoll,
+    DirectoryWatchStop,
     /// Display a desktop notification via the tray icon (`NIF_INFO`) or ephemeral balloon.
     Notify,
     /// Query current OS theme (`"dark"` or `"light"`).
@@ -332,6 +336,9 @@ impl WindowCommand {
             Self::FileCopyTo => "file-copy-to",
             Self::SafeStorageEncrypt => "safe-storage-encrypt",
             Self::SafeStorageDecrypt => "safe-storage-decrypt",
+            Self::DirectoryWatchStart => "directory-watch-start",
+            Self::DirectoryWatchPoll => "directory-watch-poll",
+            Self::DirectoryWatchStop => "directory-watch-stop",
             Self::Notify => "notify",
             Self::GetTheme => "get-theme",
             Self::GetPlatform => "get-platform",
@@ -539,6 +546,9 @@ fn parse_window_command_name(name: &str) -> Option<WindowCommand> {
         "file-copy-to" => Some(WindowCommand::FileCopyTo),
         "safe-storage-encrypt" => Some(WindowCommand::SafeStorageEncrypt),
         "safe-storage-decrypt" => Some(WindowCommand::SafeStorageDecrypt),
+        "directory-watch-start" => Some(WindowCommand::DirectoryWatchStart),
+        "directory-watch-poll" => Some(WindowCommand::DirectoryWatchPoll),
+        "directory-watch-stop" => Some(WindowCommand::DirectoryWatchStop),
         "notify" => Some(WindowCommand::Notify),
         "get-theme" => Some(WindowCommand::GetTheme),
         "get-platform" => Some(WindowCommand::GetPlatform),
@@ -1623,6 +1633,12 @@ pub const PRELOAD_SCRIPT: &str = r#"
     },
   });
 
+  const directoryWatchApi = Object.freeze({
+    pickAndStart() { return parseJsonReply(callHostWindow("directory-watch-start", "")); },
+    poll(id) { return parseJsonReply(callHostWindow("directory-watch-poll", id == null ? "" : String(id))); },
+    stop(id) { return parseJsonReply(callHostWindow("directory-watch-stop", id == null ? "" : String(id))); },
+  });
+
   const safeStorageApi = Object.freeze({
     encrypt(plaintext) { return callHostWindow("safe-storage-encrypt", plaintext == null ? "" : String(plaintext)); },
     encryptAsync(plaintext) { return callHostWindowAsync("safe-storage-encrypt", plaintext == null ? "" : String(plaintext), false); },
@@ -1762,6 +1778,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
     window: windowApi,
     dialog: dialogApi,
     files: filesApi,
+    directoryWatch: directoryWatchApi,
     safeStorage: safeStorageApi,
     clipboard: clipboardApi,
     autostart: autostartApi,

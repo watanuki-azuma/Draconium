@@ -56,6 +56,7 @@ mod bridge;
 mod dn_protocol;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod embedder_ui;
+mod file_watch;
 mod host;
 mod input;
 #[doc(hidden)]
