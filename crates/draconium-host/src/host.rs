@@ -846,6 +846,7 @@ struct Delegate {
     autostart_args: Vec<&'static str>,
     crash_dir: PathBuf,
     files: RefCell<FileAccessRegistry>,
+    directory_watches: RefCell<crate::file_watch::DirectoryWatches>,
     tray: Option<Rc<TrayHandle>>,
     presentations: bool,
     tray_active: bool,
@@ -1624,6 +1625,32 @@ impl Delegate {
             WindowCommand::FileReadBase64 => {
                 return self.files.borrow().read_base64(payload);
             }
+            WindowCommand::DirectoryWatchStart => {
+                self.directory_watches.borrow().check_start()?;
+                if !payload.is_empty() {
+                    return Err("directory watch paths must come from the picker".to_owned());
+                }
+                let scope = self.directory_watches.borrow().scope();
+                let folder = embedder_ui::show_select_folder_dialog(
+                    hwnd,
+                    "監視するローカルフォルダを選択",
+                    self.non_interactive,
+                )
+                .ok_or_else(|| "cancelled".to_owned())?;
+                let path = crate::json::json_string(&folder.to_string_lossy());
+                let mut watches = self.directory_watches.borrow_mut();
+                if watches.scope() != scope {
+                    return Err("directory watch request expired".to_owned());
+                }
+                let id = watches.start(folder)?;
+                return Ok(format!(r#"{{"id":"{id}","path":{path}}}"#));
+            }
+            WindowCommand::DirectoryWatchPoll => {
+                return self.directory_watches.borrow_mut().poll(payload);
+            }
+            WindowCommand::DirectoryWatchStop => {
+                return self.directory_watches.borrow_mut().stop(payload);
+            }
             WindowCommand::SafeStorageEncrypt => {
                 if payload.len() > MAX_CAPABILITY_FILE_BYTES {
                     return Err("暗号化データが大きすぎます".to_owned());
@@ -1882,6 +1909,11 @@ impl Delegate {
         self.capabilities
             .check_window_command_name(command.as_str())?;
         match command {
+            WindowCommand::DirectoryWatchStart
+            | WindowCommand::DirectoryWatchPoll
+            | WindowCommand::DirectoryWatchStop => {
+                Err("directory watch operations require the synchronous bridge".to_owned())
+            }
             WindowCommand::CapturePng
             | WindowCommand::ExportPdf
             | WindowCommand::SessionListSiteData
@@ -2044,6 +2076,7 @@ impl WebViewDelegate for Delegate {
 
     fn notify_crashed(&self, webview: WebView, reason: String, backtrace: Option<String>) {
         eprintln!("[webview crashed] {reason}");
+        self.directory_watches.borrow_mut().clear();
         if let Some(ref bt) = backtrace {
             eprintln!("{bt}");
         }
@@ -2063,6 +2096,7 @@ impl WebViewDelegate for Delegate {
     fn notify_closed(&self, _: WebView) {
         self.close_in_progress.set(false);
         self.close_started_at.set(None);
+        self.directory_watches.borrow_mut().clear();
         self.should_exit.set(true);
         self.waker.wake();
     }
@@ -2095,6 +2129,7 @@ impl WebViewDelegate for Delegate {
             self.initial_file_dir.as_deref(),
             self.dev_origin.as_ref(),
         ) {
+            self.directory_watches.borrow_mut().clear();
             request.allow();
         } else {
             request.deny();
@@ -2813,6 +2848,7 @@ fn spawn_child_window(
         autostart_args: state.delegate.autostart_args.clone(),
         crash_dir: state.delegate.crash_dir.clone(),
         files: RefCell::new(FileAccessRegistry::new()),
+        directory_watches: RefCell::default(),
         tray: state.delegate.tray.clone(),
         presentations: false,
         tray_active: false,
@@ -3139,6 +3175,7 @@ impl ApplicationHandler<HostEvent> for App {
             autostart_args: config.autostart_args,
             crash_dir: config.crash_dir,
             files: RefCell::new(FileAccessRegistry::new()),
+            directory_watches: RefCell::default(),
             tray: tray.clone(),
             presentations: config.window.presentations,
             tray_active,

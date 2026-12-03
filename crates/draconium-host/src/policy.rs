@@ -30,6 +30,7 @@ pub enum Capability {
     FileDialogs,
     FileDrop,
     SafeStorage,
+    DirectoryWatch,
     Notifications,
     WindowSizing,
     OpacityControl,
@@ -49,6 +50,7 @@ impl Capability {
             Self::FileDialogs => "file_dialogs",
             Self::FileDrop => "file_drop",
             Self::SafeStorage => "safe_storage",
+            Self::DirectoryWatch => "directory_watch",
             Self::Notifications => "notifications",
             Self::WindowSizing => "window_sizing",
             Self::OpacityControl => "opacity_control",
@@ -72,6 +74,7 @@ pub struct Capabilities {
     /// Also allow child windows to read files explicitly dropped into them.
     pub allow_child_file_drop: bool,
     pub allow_safe_storage: bool,
+    pub allow_directory_watch: bool,
     pub allow_notifications: bool,
     pub allow_window_sizing: bool,
     pub allow_opacity_control: bool,
@@ -94,6 +97,7 @@ impl Capabilities {
             allow_file_dialogs: false,
             allow_file_drop: false,
             allow_child_file_drop: false,
+            allow_directory_watch: false,
             allow_safe_storage: false,
             allow_notifications: false,
             allow_window_sizing: false,
@@ -121,6 +125,7 @@ impl Capabilities {
             allow_file_dialogs: true,
             allow_file_drop: true,
             allow_child_file_drop: false,
+            allow_directory_watch: false,
             allow_safe_storage: true,
             allow_notifications: true,
             allow_window_sizing: true,
@@ -177,6 +182,12 @@ impl Capabilities {
     /// Permit child-window drops when file drop is also enabled for the parent.
     pub fn with_child_file_drop(mut self, allow: bool) -> Self {
         self.allow_child_file_drop = allow;
+        self
+    }
+
+    /// Allow the primary page to pick and watch a local folder.
+    pub fn with_directory_watch(mut self, allow: bool) -> Self {
+        self.allow_directory_watch = allow;
         self
     }
 
@@ -241,6 +252,7 @@ impl Capabilities {
             allow_file_dialogs: false,
             allow_file_drop: self.allow_file_drop && self.allow_child_file_drop,
             allow_child_file_drop: false,
+            allow_directory_watch: false,
             allow_safe_storage: false,
             allow_notifications: self.allow_notifications,
             allow_window_sizing: self.allow_window_sizing,
@@ -263,6 +275,7 @@ impl Capabilities {
             Capability::FileDialogs => self.allow_file_dialogs,
             Capability::FileDrop => self.allow_file_drop,
             Capability::SafeStorage => self.allow_safe_storage,
+            Capability::DirectoryWatch => self.allow_directory_watch,
             Capability::Notifications => self.allow_notifications,
             Capability::WindowSizing => self.allow_window_sizing,
             Capability::OpacityControl => self.allow_opacity_control,
@@ -308,6 +321,9 @@ impl Capabilities {
                 }
             }
             "safe-storage-encrypt" | "safe-storage-decrypt" => self.check(Capability::SafeStorage),
+            "directory-watch-start" | "directory-watch-poll" | "directory-watch-stop" => {
+                self.check(Capability::DirectoryWatch)
+            }
             "notify" | "request-user-attention" => self.check(Capability::Notifications),
             "clipboard-read-text" | "clipboard-read-html" | "clipboard-read-image" => {
                 self.check(Capability::ClipboardRead)
@@ -569,5 +585,25 @@ mod tests {
                 .is_err()
         );
         assert!(child.check_app_command("list_notes").is_err());
+    }
+
+    #[test]
+    fn directory_watch_is_opt_in_and_never_inherited() {
+        for command in [
+            "directory-watch-start",
+            "directory-watch-poll",
+            "directory-watch-stop",
+        ] {
+            let standard = Capabilities::standard_desktop();
+            assert!(standard.check_window_command_name(command).is_err());
+            let enabled = standard.with_directory_watch(true);
+            assert!(enabled.check_window_command_name(command).is_ok());
+            assert!(
+                enabled
+                    .attenuate_for_child()
+                    .check_window_command_name(command)
+                    .is_err()
+            );
+        }
     }
 }
