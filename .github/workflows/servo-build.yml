@@ -62,6 +62,18 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Configure short Cargo paths
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Servo's Git checkout includes deep Web Platform Test paths.
+          $driveRoot = [IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)
+          "CARGO_HOME=$(Join-Path $driveRoot 'c')" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $driveRoot 't')" >> $env:GITHUB_ENV
+          "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> $env:GITHUB_ENV
+          git config --global core.longpaths true
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to enable Git long paths' }
+
       - name: Check Windows GStreamer SDK
         if: ${{ inputs.media_gstreamer && runner.os == 'Windows' }}
         shell: pwsh
@@ -147,10 +159,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            probes/servo/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-servo-${{ github.event_name == 'workflow_dispatch' && 'release' || 'check' }}${{ inputs.media_gstreamer && '-gst' || '' }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('probes/servo/Cargo.lock', 'probes/servo/Cargo.toml', 'crates/draconium-host/Cargo.toml', 'probes/servo/vendor/servo-paint/Cargo.toml') }}
+            ${{ env.CARGO_HOME }}/registry
+            ${{ env.CARGO_HOME }}/git
+            ${{ env.CARGO_TARGET_DIR }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-servo-${{ runner.os == 'Windows' && 'short-v1-' || '' }}${{ github.event_name == 'workflow_dispatch' && 'release' || 'check' }}${{ inputs.media_gstreamer && '-gst' || '' }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('probes/servo/Cargo.lock', 'probes/servo/Cargo.toml', 'crates/draconium-host/Cargo.toml', 'probes/servo/vendor/servo-paint/Cargo.toml') }}
 
       - name: Check showcase and patched Servo paint crate
         if: github.event_name != 'workflow_dispatch'
