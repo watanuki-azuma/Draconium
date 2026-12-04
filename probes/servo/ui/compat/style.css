@@ -1,0 +1,91 @@
+:root {
+  color-scheme: light dark;
+  font: 15px/1.45 system-ui, sans-serif;
+  background: #f4f6f8;
+  color: #1b2735;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+.shell {
+  max-width: 78rem;
+  margin: 0 auto;
+  padding: 1.75rem clamp(1.25rem, 4vw, 3rem);
+}
+.eyebrow {
+  margin: 0;
+  color: #315488;
+  font-size: .75rem;
+  font-weight: 700;
+  letter-spacing: .1em;
+}
+h1 {
+  margin: .3rem 0 .15rem;
+  font-size: clamp(1.6rem, 3.5vw, 2.35rem);
+  line-height: 1.15;
+}
+.description, .hint, .status { margin: .5rem 0; }
+.hint { color: #46586c; font-size: .85rem; }
+.toolbar, .decision-actions, .document-row, .readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem;
+}
+.toolbar { margin: 1.15rem 0 .85rem; }
+.spacer-button, #dirty { margin-inline-start: auto; }
+button {
+  padding: .48rem .8rem;
+  border: 1px solid #a4b0bd;
+  border-radius: .25rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+button:not(:disabled) { cursor: pointer; }
+button:not(:disabled):hover { background: #e7edf4; }
+button:disabled { opacity: .55; }
+:focus-visible { outline: 2px solid #2860b5; outline-offset: 2px; }
+.document-row { margin: .5rem 0 .35rem; }
+#filename { font-weight: 650; word-break: break-word; }
+#dirty { color: #526479; font-size: .85rem; }
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 14rem;
+  height: 42vh;
+  padding: .75rem;
+  border: 1px solid #a4b0bd;
+  border-radius: .25rem;
+  background: #fff;
+  color: inherit;
+  font: .95rem/1.5 ui-monospace, Consolas, monospace;
+  resize: vertical;
+}
+.readout {
+  margin-top: .9rem;
+  padding: .55rem .75rem;
+  border-block: 1px solid #ccd5de;
+}
+.readout-label { font-weight: 650; }
+.status { min-height: 1.4em; }
+.decision {
+  padding: .75rem;
+  border: 1px solid #c39b47;
+  border-radius: .25rem;
+  background: #fff4db;
+}
+.decision h2 { font-size: 1rem; margin: 0; }
+.decision p { margin: .35rem 0 .6rem; }
+.about-shell { max-width: 40rem; }
+
+@media (prefers-color-scheme: dark) {
+  :root { background: #141c26; color: #edf1f6; }
+  .eyebrow { color: #a8c8f7; }
+  .hint, #dirty { color: #b2c2d5; }
+  button, textarea { background: #202b38; border-color: #56677a; }
+  button:not(:disabled):hover { background: #304054; }
+  :focus-visible { outline-color: #8bb4f0; }
+  .readout { border-color: #56677a; }
+  .decision { background: #3d3220; border-color: #a17c3e; }
+}
