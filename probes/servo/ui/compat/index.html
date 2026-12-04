@@ -12,14 +12,16 @@
     <header>
       <p class="eyebrow">DRACONIUM / COMPATIBILITY PROTOTYPE</p>
       <h1>Plain text editor</h1>
-      <p class="description">Open and save text through native dialogs, analyze it in the Rust host, and open a separate window.</p>
+      <p class="description">Open and save text through native dialogs, analyze it in the Rust host, and send the counts to a separate preview window.</p>
     </header>
     <div class="toolbar" role="group" aria-label="Document actions">
       <button id="open" type="button" disabled>Open…</button>
       <button id="save" type="button" disabled>Save…</button>
       <button id="analyze" type="button" disabled>Analyze</button>
-      <button id="about" class="spacer-button" type="button" disabled>Open about window</button>
+      <button id="native-menu" type="button" disabled>Native menu…</button>
+      <button id="preview" class="spacer-button" type="button" disabled>Open summary preview</button>
     </div>
+    <p class="hint">The native menu is available on Windows. The toolbar works without it.</p>
     <section id="decision" class="decision" aria-labelledby="decision-title" hidden>
       <h2 id="decision-title">Unsaved changes</h2>
       <p id="decision-detail">Save changes before continuing?</p>

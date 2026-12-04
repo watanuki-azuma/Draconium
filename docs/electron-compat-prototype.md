@@ -1,51 +1,74 @@
 # Electron-like compatibility prototype
 
-This opt-in prototype shows a small renderer-facing API and a separate
-Rust host. It does not implement Electron, run Electron's main/preload
-code, or provide context isolation. Only trusted embedded pages are
-in scope. The prototype does not change the default showcase binary,
-the shared host API, Files by Draco, or any published package.
+This opt-in example demonstrates a renderer-facing adapter backed by
+a Rust/Servo desktop host. It does not run Electron main/preload code,
+model a separate preload realm, or permit untrusted pages to use OS
+APIs. It does not change the default showcase, Files by Draco, or the
+shared host API.
 
-## Run
+## Try it
 
-Use a checkout based on Draconium's Servo 0.9 integration (#25) and
-the same toolchain and system dependencies as the existing Servo probe.
+In GitHub Actions, open a successful **Compatibility Editor Windows Preview** run for
+the prototype branch and download the `compat-editor-windows-x64`
+artifact. Extract the archive, check the SHA-256 against
+`SHA256SUMS.txt`, then run `compat_editor.exe`. This is a CI preview,
+not a signed installer or a published release.
+
+To build from a checkout based on the Servo integration in #25, use
+the existing Servo build prerequisites:
 
 ```sh
 cargo run --locked --manifest-path probes/servo/Cargo.toml --example compat_editor
 ```
 
-The editor opens a local text file through an OS picker, sends a small
-text payload to Rust for character/line counts, can open a separate
-about window, and lets the user save, discard, or stay when attempting
-to close or reload a changed document. Save uses a native picker each
-time, including on close. The child has no app-command allowlist.
-File picker tokens stay in the SDK; the UI receives the file's display
-name and text, not an arbitrary filesystem interface.
+1. Open a local text file, edit it, and choose **Analyze**. The Rust
+   host returns Unicode scalar and logical line counts for up to 64 KiB
+   of UTF-8 text.
+2. Open **Summary preview** and analyze again. The second window shows
+   the counts from the main window and supports refreshing. It never
+   receives the text, filesystem path, or picker token.
+3. Try **Native menu** with the editor focused on Windows. On an
+   unsupported OS or if the menu is unavailable, the editor toolbar
+   remains usable.
+4. Edit the document, try closing or reloading, and try all three
+   choices: save, discard, and cancel. Canceling the OS save picker
+   or failing to save must leave the document open and dirty.
 
-## Porting shape and limits
+## Adapter surface
 
 | Electron-side pattern | Prototype equivalent |
 | --- | --- |
-| Renderer `ipcRenderer.invoke` / main `ipcMain.handle` | `createCompat().ipcRenderer.invoke(channel, ...args)` / allowlisted Rust `HostHandler` |
-| Main-side file dialogs plus Node file reads/writes | Renderer adapter's `openTextFile` / `saveTextFile`; user chooses each file |
-| Main-side `BrowserWindow` | Host-managed child via `windows.openChild`; no general `BrowserWindow` API |
-| Close/quit handling with async persistence | `lifecycle.setBeforeClose`; return true to allow close, false to stay |
+| Renderer `ipcRenderer.invoke` and main `ipcMain.handle` | `createCompat().ipcRenderer.invoke(channel, ...args)` and an allowlisted Rust `HostHandler` |
+| Dialog and Node file I/O | `dialog.openTextFile` / `dialog.saveTextFile` with a native user-selected file; JS never receives an arbitrary local path |
+| Main-created secondary window | `windows.openChild` and explicit, topic-allowlisted `windowMessaging`; no cross-process IPC |
+| Native menu popup | `menu.popup` returning the selected item ID or null; no application menu bar |
+| Async quit/close control | `lifecycle.setBeforeClose`; resolve true to allow, false to keep the window |
 
-The ESM adapter and its TypeScript declarations live in
-`probes/servo/ui/compat/`. The sample is deliberately a representative
-editor, not a port of a third-party Electron program. No event-channel
-compatibility, Node.js support, or arbitrary window navigation is implied.
-Text analysis accepts up to 64 KiB of decoded UTF-8.
+The sample permits `compat:analyze` in the primary window only.
+The child does not get app commands or file dialogs. The host only
+allows `compat:ready` and `compat:summary` as window-message topics.
+The editor only sends its summary to a currently registered child.
+
+The ESM adapter and TypeScript declarations can be copied into a
+trusted app or packed locally. The package is private and is not
+published to npm:
+
+```sh
+npm pack ./probes/servo/ui/compat
+```
+
+The sample is a representative editor, not a port of a third-party
+Electron app. There is no drop-in `require('electron')` replacement,
+Node runtime, generic `BrowserWindow` API, or arbitrary navigation.
 
 ## Checks
 
 ```sh
 node --test tests/compat-sdk.test.mjs tests/compat-editor-ui.test.mjs
+cargo test --locked --manifest-path probes/servo/Cargo.toml --example compat_editor
 ```
 
-These tests use a fake Draconium transport and check SDK envelopes and
-the renderer workflow; they do not open real windows or file dialogs.
-For a native smoke check, open a text file, analyze it, open the about
-window, edit text, and verify canceling both close and the save picker
-keeps edits. Then save successfully and confirm that close proceeds.
+The JS suite uses a mock Draconium transport; it does not open OS
+windows or dialogs. The Rust tests check the analyzer input/response.
+A built executable alone does not establish that Windows GUI, menu
+DPI, and close behavior pass the manual checks above.

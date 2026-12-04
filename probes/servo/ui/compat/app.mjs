@@ -9,15 +9,26 @@ const analysis = byId("analysis");
 const openButton = byId("open");
 const saveButton = byId("save");
 const analyzeButton = byId("analyze");
-const aboutButton = byId("about");
+const previewButton = byId("preview");
+const menuButton = byId("native-menu");
 const decisionPanel = byId("decision");
 const decisionDetail = byId("decision-detail");
 const decisionSave = byId("decision-save");
 const decisionDiscard = byId("decision-discard");
 const decisionCancel = byId("decision-cancel");
-const tools = [openButton, saveButton, analyzeButton, aboutButton];
+const tools = [openButton, saveButton, analyzeButton, menuButton, previewButton];
 const choices = [decisionSave, decisionDiscard, decisionCancel];
 const noAnalysis = "Run Analyze to count characters and lines.";
+const summarySubscribers = new Set();
+const menuItems = [
+  { id: "open", label: "Open…" },
+  { id: "save", label: "Save…" },
+  { type: "separator" },
+  { label: "Analysis", submenu: [
+    { id: "analyze", label: "Analyze" },
+    { id: "preview", label: "Open summary preview" },
+  ] },
+];
 
 let compat;
 let currentName = "untitled.txt";
@@ -26,6 +37,7 @@ let savedSource = "";
 let busy = false;
 let decision = null;
 let lifecycleApproved = false;
+let currentSummary = null;
 
 const isDirty = () => editor.value !== cleanText;
 const say = (message) => { status.textContent = message; };
@@ -42,7 +54,32 @@ function render() {
   decisionCancel.disabled = false;
 }
 
+function sendSummary(peer) {
+  try {
+    compat.windowMessaging.send(peer, "compat:summary", currentSummary);
+  } catch (_) {
+    // A preview may close or reload between listing it and sending.
+    summarySubscribers.delete(peer);
+  }
+}
+
+function setSummary(summary) {
+  currentSummary = summary;
+  if (!summarySubscribers.size) return;
+  try {
+    const currentPeers = new Set(compat.windowMessaging.peers()
+      .filter(({ role }) => role === "child").map(({ id }) => id));
+    for (const peer of summarySubscribers) {
+      if (currentPeers.has(peer)) sendSummary(peer);
+      else summarySubscribers.delete(peer);
+    }
+  } catch (_) {
+    // IPC failure should never disrupt editing or the local analysis.
+  }
+}
+
 async function save() {
+  if (busy || lifecycleApproved) return false;
   const snapshot = editor.value;
   busy = true;
   render();
@@ -122,10 +159,11 @@ window.addEventListener("draconium:lifecycle-cancelled", () => {
 
 editor.addEventListener("input", () => {
   analysis.textContent = noAnalysis;
+  setSummary(null);
   render();
 });
 
-openButton.addEventListener("click", async () => {
+async function openFile() {
   if (busy || decision || lifecycleApproved) return;
   if (isDirty() && !await ask("opening another file", false)) return;
   busy = true;
@@ -144,6 +182,7 @@ openButton.addEventListener("click", async () => {
     editor.value = savedSource;
     cleanText = editor.value;
     analysis.textContent = noAnalysis;
+    setSummary(null);
     say("Opened " + currentName + ".");
   } catch (error) {
     say("Could not open file. " + errorText(error));
@@ -152,13 +191,13 @@ openButton.addEventListener("click", async () => {
     render();
     editor.focus();
   }
-});
+}
 
-saveButton.addEventListener("click", () => {
-  if (!busy && !decision && !lifecycleApproved) void save();
-});
+function saveFile() {
+  if (!decision) return save();
+}
 
-analyzeButton.addEventListener("click", async () => {
+async function analyzeFile() {
   if (busy || decision || lifecycleApproved) return;
   busy = true;
   render();
@@ -172,39 +211,90 @@ analyzeButton.addEventListener("click", async () => {
         || result.characters < 0 || result.lines < 0) {
       throw new Error("Host returned an invalid count.");
     }
-    analysis.textContent = result.characters + " characters / " + result.lines + " lines";
+    const summary = { characters: result.characters, lines: result.lines };
+    analysis.textContent = summary.characters + " characters / " + summary.lines + " lines";
+    setSummary(summary);
     say("Analysis complete.");
   } catch (error) {
     analysis.textContent = noAnalysis;
+    setSummary(null);
     say("Could not analyze. " + errorText(error));
   } finally {
     busy = false;
     render();
   }
-});
+}
 
-aboutButton.addEventListener("click", async () => {
+async function openPreview() {
   if (busy || decision || lifecycleApproved) return;
   busy = true;
   render();
   try {
+    // Connect the primary before the child can request a snapshot.
+    compat.windowMessaging.connect();
     await compat.windows.openChild({
       url: "dn://app/compat/child.html",
-      title: "About the Compat Editor",
+      title: "Document Summary Preview",
       width: 520,
       height: 380,
     });
-    say("About window opened.");
+    say("Summary preview opened.");
   } catch (error) {
-    say("Could not open the about window. " + errorText(error));
+    say("Could not open the summary preview. " + errorText(error));
   } finally {
     busy = false;
     render();
   }
-});
+}
+
+async function showNativeMenu() {
+  if (busy || decision || lifecycleApproved) return;
+  // Use the button as the anchor for both pointer and keyboard activation.
+  const anchor = menuButton.getBoundingClientRect();
+  let selected;
+  busy = true;
+  render();
+  try {
+    selected = await compat.menu.popup(menuItems, {
+      x: Math.max(0, Math.round(anchor.left)),
+      y: Math.max(0, Math.round(anchor.bottom)),
+    });
+  } catch (error) {
+    say("Native menu unavailable. Use the toolbar. " + errorText(error));
+    return;
+  } finally {
+    busy = false;
+    render();
+  }
+  switch (selected) {
+    case "open": await openFile(); break;
+    case "save": await saveFile(); break;
+    case "analyze": await analyzeFile(); break;
+    case "preview": await openPreview(); break;
+  }
+}
+
+openButton.addEventListener("click", openFile);
+saveButton.addEventListener("click", saveFile);
+analyzeButton.addEventListener("click", analyzeFile);
+previewButton.addEventListener("click", openPreview);
+menuButton.addEventListener("click", showNativeMenu);
 
 try {
   compat = createCompat();
+  const disposeMessages = compat.windowMessaging.onMessage(({ from, topic, data }) => {
+    if (topic !== "compat:ready" || data !== null) return;
+    try {
+      const isChild = compat.windowMessaging.peers()
+        .some(({ id, role }) => id === from && role === "child");
+      if (!isChild) return;
+      summarySubscribers.add(from);
+      sendSummary(from);
+    } catch (_) {
+      // The child can retry if it requested data while either window was loading.
+    }
+  });
+  window.addEventListener("pagehide", disposeMessages, { once: true });
   compat.lifecycle.setBeforeClose((reason) => {
     if (busy || decision || lifecycleApproved) {
       if (!decision && !lifecycleApproved) say("Finish the current document action before trying again.");

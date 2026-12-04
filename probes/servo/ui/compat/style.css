@@ -77,7 +77,7 @@ textarea {
 }
 .decision h2 { font-size: 1rem; margin: 0; }
 .decision p { margin: .35rem 0 .6rem; }
-.about-shell { max-width: 40rem; }
+.preview-shell { max-width: 40rem; }
 
 @media (prefers-color-scheme: dark) {
   :root { background: #141c26; color: #edf1f6; }

@@ -160,3 +160,96 @@ test("unavailable bridge and asynchronous transport failure are structured", asy
     error instanceof CompatError && error.code === "BRIDGE_FAILURE" && error.cause === original
   ));
 });
+
+test("window messaging connects, enumerates peers, sends raw JSON and unsubscribes", () => {
+  const me = "0".repeat(32);
+  const peer = "1".repeat(32);
+  const sent = [];
+  const listeners = new Set();
+  let disposals = 0;
+  const native = {
+    connect() {
+      assert.equal(this, native);
+      return ok(me);
+    },
+    peers() { return ok([{ id: peer, role: "child" }]); },
+    send(...args) {
+      sent.push(args);
+      return ok("queued");
+    },
+    onMessage(listener) {
+      listeners.add(listener);
+      return () => {
+        disposals++;
+        listeners.delete(listener);
+      };
+    },
+  };
+  const sdk = createCompat({ windowMessaging: native });
+  assert.equal(sdk.windowMessaging.connect(), me);
+  assert.deepEqual(sdk.windowMessaging.peers(), [{ id: peer, role: "child" }]);
+  assert.equal(sdk.windowMessaging.send(peer, "memo.note", { title: "新規" }), undefined);
+  assert.deepEqual(sent, [[peer, "memo.note", { title: "新規" }]]);
+  const received = [];
+  const unsubscribe = sdk.windowMessaging.onMessage(message => received.push(message));
+  for (const listener of listeners) listener({ from: peer, topic: "memo.note", data: { title: "新規" } });
+  unsubscribe();
+  unsubscribe();
+  assert.equal(disposals, 1);
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(received, [{ from: peer, topic: "memo.note", data: { title: "新規" } }]);
+});
+
+test("not-ready and failed window-message acknowledgments stay structured", () => {
+  const sdk = createCompat({
+    windowMessaging: {
+      connect() { return rejected("window_message_document_not_ready"); },
+      peers() { return ok([{ id: "ignored", role: "sibling" }]); },
+      send() { return rejected("window_message_peer_unavailable"); },
+    },
+  });
+  assert.throws(() => sdk.windowMessaging.connect(), {
+    code: "HOST_ERROR", operation: "windowMessaging.connect", message: "window_message_document_not_ready",
+  });
+  assert.throws(() => sdk.windowMessaging.peers(), { code: "INVALID_REPLY" });
+  assert.throws(() => sdk.windowMessaging.send("peer", "memo.note", null), {
+    code: "HOST_ERROR", message: "window_message_peer_unavailable",
+  });
+  assert.throws(() => sdk.windowMessaging.onMessage(null), { code: "INVALID_ARGUMENT" });
+});
+
+test("menu forwards descriptor and coordinates and keeps native cancellation distinct", async () => {
+  const items = [{ id: "save", label: "Save" }, { type: "separator" }, {
+    label: "View", submenu: [{ id: "preview", label: "Preview", checked: true }],
+  }];
+  const position = { x: 20, y: 40 };
+  let reply = ok("save");
+  const sdk = createCompat({
+    menu: {
+      async popup(popupItems, at) {
+        assert.deepEqual(popupItems, items);
+        assert.deepEqual(at, position);
+        return reply;
+      },
+    },
+  });
+  const popup = () => sdk.menu.popup(items, position);
+  assert.equal(await popup(), "save");
+  reply = ok(null);
+  assert.equal(await popup(), null);
+  reply = rejected("Native menus are unsupported on this platform");
+  await assert.rejects(popup(), { code: "HOST_ERROR", message: "Native menus are unsupported on this platform" });
+  reply = ok({ selected: "save" });
+  await assert.rejects(popup(), { code: "INVALID_REPLY" });
+});
+
+test("older bridges can be wrapped without window messaging or menu methods", async () => {
+  const sdk = createCompat({ invokeAsync: async () => ok("null") });
+  assert.equal(await sdk.ipcRenderer.invoke("memo.read"), null);
+  assert.throws(() => sdk.windowMessaging.connect(), {
+    code: "BRIDGE_UNAVAILABLE", operation: "windowMessaging.connect",
+  });
+  await assert.rejects(sdk.menu.popup([], { x: 0, y: 0 }), {
+    code: "BRIDGE_UNAVAILABLE", operation: "menu.popup",
+  });
+});

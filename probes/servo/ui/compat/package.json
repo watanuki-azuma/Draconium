@@ -1,0 +1,16 @@
+{
+  "name": "@draconium/compat",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Experimental Draconium renderer compatibility adapter",
+  "license": "MPL-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./sdk.d.mts",
+      "import": "./sdk.mjs"
+    }
+  },
+  "types": "./sdk.d.mts",
+  "files": ["sdk.mjs", "sdk.d.mts"]
+}

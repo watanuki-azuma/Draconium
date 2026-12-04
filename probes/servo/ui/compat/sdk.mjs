@@ -18,13 +18,11 @@ function invalidReply(operation) {
   return new CompatError(operation, "INVALID_REPLY", `Unexpected Draconium reply: ${operation}`);
 }
 
-async function request(operation, call, { cancelable = false } = {}) {
-  let reply;
-  try {
-    reply = await call();
-  } catch (cause) {
-    throw new CompatError(operation, "BRIDGE_FAILURE", `Draconium call failed: ${operation}`, { cause });
-  }
+function bridgeFailure(operation, cause) {
+  return new CompatError(operation, "BRIDGE_FAILURE", `Draconium call failed: ${operation}`, { cause });
+}
+
+function decodeReply(operation, reply, cancelable = false) {
   if (reply?.ok === true && Object.hasOwn(reply, "data")) {
     return { canceled: false, data: reply.data };
   }
@@ -33,6 +31,40 @@ async function request(operation, call, { cancelable = false } = {}) {
     throw new CompatError(operation, "HOST_ERROR", reply.error);
   }
   throw invalidReply(operation);
+}
+
+async function request(operation, call, { cancelable = false } = {}) {
+  let reply;
+  try {
+    reply = await call();
+  } catch (cause) {
+    throw bridgeFailure(operation, cause);
+  }
+  return decodeReply(operation, reply, cancelable);
+}
+
+function getOptionalMethod(bridge, group, method) {
+  const operation = group + "." + method;
+  const namespace = bridge[group];
+  if (typeof namespace?.[method] !== "function") {
+    throw new CompatError(operation, "BRIDGE_UNAVAILABLE", `Draconium bridge method unavailable: ${operation}`);
+  }
+  return namespace[method].bind(namespace);
+}
+
+function callSync(operation, call) {
+  try {
+    return call();
+  } catch (cause) {
+    throw bridgeFailure(operation, cause);
+  }
+}
+
+function requestSync(bridge, group, method, ...args) {
+  const operation = group + "." + method;
+  const nativeMethod = getOptionalMethod(bridge, group, method);
+  const reply = callSync(operation, () => nativeMethod(...args));
+  return decodeReply(operation, reply).data;
 }
 
 // The host invokes a single hook. Registrations use last-installed precedence, and
@@ -150,5 +182,51 @@ export function createCompat(bridge = globalThis.Draconium, target = globalThis)
     },
   });
 
-  return Object.freeze({ ipcRenderer, dialog, windows, lifecycle });
+  const windowMessaging = Object.freeze({
+    connect() {
+      const id = requestSync(bridge, "windowMessaging", "connect");
+      if (typeof id !== "string" || !id) throw invalidReply("windowMessaging.connect");
+      return id;
+    },
+    peers() {
+      const peers = requestSync(bridge, "windowMessaging", "peers");
+      if (!Array.isArray(peers) || !peers.every(peer => (
+        typeof peer?.id === "string" && peer.id && (peer.role === "primary" || peer.role === "child")
+      ))) throw invalidReply("windowMessaging.peers");
+      return peers.map(({ id, role }) => ({ id, role }));
+    },
+    send(peer, topic, data) {
+      const ack = requestSync(bridge, "windowMessaging", "send", peer, topic, data);
+      if (ack !== "queued") throw invalidReply("windowMessaging.send");
+    },
+    onMessage(listener) {
+      const operation = "windowMessaging.onMessage";
+      if (typeof listener !== "function") {
+        throw new CompatError(operation, "INVALID_ARGUMENT", "Expected a window message listener");
+      }
+      const subscribe = getOptionalMethod(bridge, "windowMessaging", "onMessage");
+      const dispose = callSync(operation, () => subscribe(({ from, topic, data }) => {
+        listener({ from, topic, data });
+      }));
+      if (typeof dispose !== "function") throw invalidReply(operation);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        dispose();
+      };
+    },
+  });
+
+  const menu = Object.freeze({
+    async popup(items, position) {
+      const operation = "menu.popup";
+      const popup = getOptionalMethod(bridge, "menu", "popup");
+      const { data } = await request(operation, () => popup(items, position));
+      if (data !== null && typeof data !== "string") throw invalidReply(operation);
+      return data;
+    },
+  });
+
+  return Object.freeze({ ipcRenderer, dialog, windows, lifecycle, windowMessaging, menu });
 }

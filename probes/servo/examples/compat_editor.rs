@@ -12,6 +12,7 @@ use draconium_host::{
 };
 
 const ANALYZE: &str = "compat:analyze";
+const WINDOW_TOPICS: [&str; 2] = ["compat:ready", "compat:summary"];
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 6 * MAX_TEXT_BYTES + 16;
 
@@ -84,7 +85,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Capabilities::restricted()
             .with_app_commands([ANALYZE])
             .with_file_dialogs(true)
-            .with_child_windows(true),
+            .with_child_windows(true)
+            .with_window_message_topics(WINDOW_TOPICS)
+            .with_native_menus(cfg!(target_os = "windows")),
     )
     .with_async_close(true);
 

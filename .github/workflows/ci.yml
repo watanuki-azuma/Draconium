@@ -29,6 +29,14 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Test compatibility SDK
+        if: hashFiles('tests/compat-sdk.test.mjs') != ''
+        run: node --test tests/compat-sdk.test.mjs
+
+      - name: Test compatibility editor UI
+        if: hashFiles('tests/compat-editor-ui.test.mjs') != ''
+        run: node --test tests/compat-editor-ui.test.mjs
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
