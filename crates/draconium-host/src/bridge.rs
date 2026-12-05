@@ -234,10 +234,16 @@ pub enum WindowCommand {
     FileReadText,
     /// Read base64 bytes from a capability-scoped file token (dropped or picked).
     FileReadBase64,
+    /// Copy a capability-scoped file to a destination chosen in a native dialog.
+    FileCopyTo,
     /// Encrypt UTF-8 text with Windows DPAPI (`safeStorage.encrypt`).
     SafeStorageEncrypt,
     /// Decrypt base64 ciphertext with Windows DPAPI (`safeStorage.decrypt`).
     SafeStorageDecrypt,
+    /// Pick a folder and begin a capability-scoped local directory watch.
+    DirectoryWatchStart,
+    DirectoryWatchPoll,
+    DirectoryWatchStop,
     /// Display a desktop notification via the tray icon (`NIF_INFO`) or ephemeral balloon.
     Notify,
     /// Query current OS theme (`"dark"` or `"light"`).
@@ -270,12 +276,17 @@ pub enum WindowCommand {
     SessionListSiteData,
     /// Clear site data (`SiteDataManager::clear_site_data`).
     SessionClearSiteData,
+    /// Show an app-defined native popup menu.
+    ShowNativeMenu,
     /// Clear all or session-only cookies (`SiteDataManager::clear_cookies`).
     SessionClearCookies,
     /// Clear Servo's network cache (`NetworkManager::clear_cache`).
     SessionClearCache,
     /// Open a secondary child window (`WebViewBuilder::new`) with attenuated capabilities.
     OpenChildWindow,
+    WindowMessageConnect,
+    WindowMessagePeers,
+    WindowMessageSend,
 }
 
 impl WindowCommand {
@@ -317,12 +328,17 @@ impl WindowCommand {
             Self::ExportPdf => "export-pdf",
             Self::SaveDownload => "save-download",
             Self::DialogOpenFile => "dialog-open-file",
+            Self::ShowNativeMenu => "show-native-menu",
             Self::DialogSelectFolder => "dialog-select-folder",
             Self::DialogSaveFile => "dialog-save-file",
             Self::FileReadText => "file-read-text",
             Self::FileReadBase64 => "file-read-base64",
+            Self::FileCopyTo => "file-copy-to",
             Self::SafeStorageEncrypt => "safe-storage-encrypt",
             Self::SafeStorageDecrypt => "safe-storage-decrypt",
+            Self::DirectoryWatchStart => "directory-watch-start",
+            Self::DirectoryWatchPoll => "directory-watch-poll",
+            Self::DirectoryWatchStop => "directory-watch-stop",
             Self::Notify => "notify",
             Self::GetTheme => "get-theme",
             Self::GetPlatform => "get-platform",
@@ -342,6 +358,9 @@ impl WindowCommand {
             Self::SessionClearCookies => "session-clear-cookies",
             Self::SessionClearCache => "session-clear-cache",
             Self::OpenChildWindow => "open-child-window",
+            Self::WindowMessageConnect => "window-message-connect",
+            Self::WindowMessagePeers => "window-message-peers",
+            Self::WindowMessageSend => "window-message-send",
         }
     }
 }
@@ -369,6 +388,42 @@ pub fn sanitize_window_title(raw: &str, fallback: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsyncCallId {
+    document: u128,
+    sequence: u32,
+}
+
+impl AsyncCallId {
+    const MAX_SEQUENCE: u32 = 0x100000;
+
+    fn parse(value: &str) -> Option<Self> {
+        let (document, sequence) = value.split_once('.')?;
+        if document.len() != 32
+            || !document
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || sequence.is_empty()
+            || sequence.len() > 7
+            || sequence.starts_with('0')
+            || !sequence.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let sequence = sequence.parse().ok()?;
+        (sequence <= Self::MAX_SEQUENCE).then_some(Self {
+            document: u128::from_str_radix(document, 16).ok()?,
+            sequence,
+        })
+    }
+}
+
+impl std::fmt::Display for AsyncCallId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}.{}", self.document, self.sequence)
+    }
+}
+
 /// Classification of an incoming `SimpleDialog::Prompt` command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeCommand<'a> {
@@ -376,11 +431,14 @@ pub enum BridgeCommand<'a> {
     Window(WindowCommand),
     /// Authenticated non-blocking async host window/platform command.
     WindowAsync {
-        call_id: u64,
+        call_id: AsyncCallId,
         command: WindowCommand,
     },
     /// Authenticated non-blocking async application command.
-    AppAsync { call_id: u64, command: &'a str },
+    AppAsync {
+        call_id: AsyncCallId,
+        command: &'a str,
+    },
     /// Unauthenticated or unknown privileged command — must be rejected and
     /// never forwarded to the application handler.
     Rejected(String),
@@ -520,11 +578,16 @@ fn parse_window_command_name(name: &str) -> Option<WindowCommand> {
         "save-download" => Some(WindowCommand::SaveDownload),
         "dialog-open-file" => Some(WindowCommand::DialogOpenFile),
         "dialog-select-folder" => Some(WindowCommand::DialogSelectFolder),
+        "show-native-menu" => Some(WindowCommand::ShowNativeMenu),
         "dialog-save-file" => Some(WindowCommand::DialogSaveFile),
         "file-read-text" => Some(WindowCommand::FileReadText),
         "file-read-base64" => Some(WindowCommand::FileReadBase64),
+        "file-copy-to" => Some(WindowCommand::FileCopyTo),
         "safe-storage-encrypt" => Some(WindowCommand::SafeStorageEncrypt),
         "safe-storage-decrypt" => Some(WindowCommand::SafeStorageDecrypt),
+        "directory-watch-start" => Some(WindowCommand::DirectoryWatchStart),
+        "directory-watch-poll" => Some(WindowCommand::DirectoryWatchPoll),
+        "directory-watch-stop" => Some(WindowCommand::DirectoryWatchStop),
         "notify" => Some(WindowCommand::Notify),
         "get-theme" => Some(WindowCommand::GetTheme),
         "get-platform" => Some(WindowCommand::GetPlatform),
@@ -544,6 +607,9 @@ fn parse_window_command_name(name: &str) -> Option<WindowCommand> {
         "session-clear-cookies" => Some(WindowCommand::SessionClearCookies),
         "session-clear-cache" => Some(WindowCommand::SessionClearCache),
         "open-child-window" => Some(WindowCommand::OpenChildWindow),
+        "window-message-connect" => Some(WindowCommand::WindowMessageConnect),
+        "window-message-peers" => Some(WindowCommand::WindowMessagePeers),
+        "window-message-send" => Some(WindowCommand::WindowMessageSend),
         _ => None,
     }
 }
@@ -574,12 +640,9 @@ pub fn classify_command<'a>(raw_message: &'a str, session_token: &str) -> Bridge
                     "不正な非同期ウィンドウコマンド形式です".to_owned(),
                 );
             };
-            let Ok(call_id) = id_str.parse::<u64>() else {
+            let Some(call_id) = AsyncCallId::parse(id_str) else {
                 return BridgeCommand::Rejected("非同期 call_id が不正です".to_owned());
             };
-            if call_id == 0 {
-                return BridgeCommand::Rejected("非同期 call_id に 0 は指定できません".to_owned());
-            }
             return match parse_window_command_name(cmd_name) {
                 Some(command) => BridgeCommand::WindowAsync { call_id, command },
                 None => {
@@ -591,10 +654,10 @@ pub fn classify_command<'a>(raw_message: &'a str, session_token: &str) -> Bridge
             let Some((id_str, app_cmd)) = app_async.split_once(':') else {
                 return BridgeCommand::Rejected("不正な非同期アプリコマンド形式です".to_owned());
             };
-            let Ok(call_id) = id_str.parse::<u64>() else {
+            let Some(call_id) = AsyncCallId::parse(id_str) else {
                 return BridgeCommand::Rejected("非同期 call_id が不正です".to_owned());
             };
-            if call_id == 0 || app_cmd.is_empty() || app_cmd.starts_with("dn-") {
+            if app_cmd.is_empty() || app_cmd.starts_with("dn-") {
                 return BridgeCommand::Rejected("不正な非同期アプリコマンド指定です".to_owned());
             }
             return BridgeCommand::AppAsync {
@@ -1252,11 +1315,12 @@ pub const PRELOAD_SCRIPT: &str = r#"
   const nativePrompt = window.prompt.bind(window);
   const listeners = new Map();
   const pendingAsync = new Map();
-  // Keep replies from a previous document from matching a new page's calls.
-  const asyncScope = new Uint32Array(1);
-  window.crypto.getRandomValues(asyncScope);
-  const firstAsyncId = asyncScope[0] * 0x100000 + 1;
-  let nextAsyncId = firstAsyncId;
+  // Use the same document scope for replies and directed messages.
+  const documentScope = Array.from(
+    window.crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, "0"),
+  ).join("");
+  let nextAsyncId = 1;
 
   function parseReply(raw) {
     if (typeof raw !== "string") return { ok: false, error: "cancelled" };
@@ -1292,14 +1356,27 @@ pub const PRELOAD_SCRIPT: &str = r#"
     if (cmd.startsWith("dn-")) {
       return Promise.resolve({ ok: false, error: "特権コマンドは window.Draconium API 経由で呼んでください" });
     }
-    if (nextAsyncId - firstAsyncId >= 0x100000) {
+    return callAsync("dn-app-async:", cmd, payload, false);
+  }
+
+  function callHostWindowAsync(name, payload, parseJson) {
+    return callAsync("dn-window-async:", name, payload, parseJson);
+  }
+
+  function callAsync(prefix, name, payload, parseJson) {
+    if (nextAsyncId > 0x100000 || pendingAsync.size >= 32) {
       return Promise.resolve({ ok: false, error: "非同期要求の回数上限に達しました" });
     }
-    const callId = nextAsyncId++;
+    const callId = documentScope + "." + nextAsyncId++;
     return new Promise((resolve) => {
-      pendingAsync.set(callId, { resolve, parseJson: false });
-      const tagged = "dn-tok:" + SESSION_TOKEN + ":dn-app-async:" + callId + ":" + cmd;
-      const syncAck = parseReply(nativePrompt(tagged, payload == null ? "" : String(payload)));
+      pendingAsync.set(callId, { resolve, parseJson: Boolean(parseJson) });
+      const tagged = "dn-tok:" + SESSION_TOKEN + ":" + prefix + callId + ":" + name;
+      let syncAck;
+      try {
+        syncAck = parseReply(nativePrompt(tagged, payload == null ? "" : String(payload)));
+      } catch (_) {
+        syncAck = { ok: false, error: "ホスト応答なし" };
+      }
       if (!syncAck.ok) {
         pendingAsync.delete(callId);
         resolve(syncAck);
@@ -1307,21 +1384,11 @@ pub const PRELOAD_SCRIPT: &str = r#"
     });
   }
 
-  function callHostWindowAsync(name, payload, parseJson) {
-    if (nextAsyncId - firstAsyncId >= 0x100000) {
-      return Promise.resolve({ ok: false, error: "非同期要求の回数上限に達しました" });
-    }
-    const callId = nextAsyncId++;
-    return new Promise((resolve) => {
-      pendingAsync.set(callId, { resolve, parseJson: Boolean(parseJson) });
-      const tagged = "dn-tok:" + SESSION_TOKEN + ":dn-window-async:" + callId + ":" + name;
-      const syncAck = parseReply(nativePrompt(tagged, payload == null ? "" : String(payload)));
-      if (!syncAck.ok) {
-        pendingAsync.delete(callId);
-        resolve(syncAck);
-      }
-    });
-  }
+  window.addEventListener("pagehide", () => {
+    const abandoned = [...pendingAsync.values()];
+    pendingAsync.clear();
+    for (const { resolve } of abandoned) resolve({ ok: false, error: "cancelled" });
+  });
 
   const resolveAsyncFn = (callId, ok, payload, isJson) => {
     const entry = pendingAsync.get(callId);
@@ -1388,6 +1455,50 @@ pub const PRELOAD_SCRIPT: &str = r#"
     writable: false,
     configurable: false,
     enumerable: false,
+  });
+
+  const windowMessageListeners = new Set();
+  Object.defineProperty(window, "__draconiumReceiveWindowMessage", {
+    value(scope, from, topic, json) {
+      if (scope !== documentScope) return;
+      let data;
+      try { data = JSON.parse(json); } catch (_) { return; }
+      for (const listener of [...windowMessageListeners]) {
+        try { listener({ from, topic, data }); } catch (error) { console.error(error); }
+      }
+    },
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+
+  const windowMessagingApi = Object.freeze({
+    connect() { return callHostWindow("window-message-connect", documentScope); },
+    peers() { return parseJsonReply(callHostWindow("window-message-peers", documentScope)); },
+    send(peer, topic, data) {
+      if (typeof peer !== "string" || !/^[0-9a-f]{32}$/.test(peer)) {
+        return { ok: false, error: "invalid_window_message_peer" };
+      }
+      if (typeof topic !== "string" || !/^[A-Za-z0-9._:-]{1,64}$/.test(topic)) {
+        return { ok: false, error: "invalid_window_message_topic" };
+      }
+      let json;
+      try { json = JSON.stringify(data); } catch (_) {
+        return { ok: false, error: "window_message_data_must_be_json" };
+      }
+      if (typeof json !== "string") {
+        return { ok: false, error: "window_message_data_must_be_json" };
+      }
+      if (json.length > 16 * 1024) {
+        return { ok: false, error: "invalid_message_size" };
+      }
+      return callHostWindow("window-message-send", [documentScope, peer, topic, json].join("\n"));
+    },
+    onMessage(listener) {
+      if (typeof listener !== "function") return () => {};
+      windowMessageListeners.add(listener);
+      return () => windowMessageListeners.delete(listener);
+    },
   });
 
   function childWindowPayload(options) {
@@ -1549,6 +1660,19 @@ pub const PRELOAD_SCRIPT: &str = r#"
     readTextAsync(token) { return callHostWindowAsync("file-read-text", token == null ? "" : String(token), false); },
     readBase64(token) { return callHostWindow("file-read-base64", token == null ? "" : String(token)); },
     readBase64Async(token) { return callHostWindowAsync("file-read-base64", token == null ? "" : String(token), false); },
+    copyToAsync(token, options) {
+      const opts = options && typeof options === "object" ? options : {};
+      return callHostWindowAsync("file-copy-to", JSON.stringify({
+        token: token == null ? "" : String(token),
+        name: opts.name == null ? null : String(opts.name),
+      }), false);
+    },
+  });
+
+  const directoryWatchApi = Object.freeze({
+    pickAndStart() { return parseJsonReply(callHostWindow("directory-watch-start", "")); },
+    poll(id) { return parseJsonReply(callHostWindow("directory-watch-poll", id == null ? "" : String(id))); },
+    stop(id) { return parseJsonReply(callHostWindow("directory-watch-stop", id == null ? "" : String(id))); },
   });
 
   const safeStorageApi = Object.freeze({
@@ -1556,6 +1680,55 @@ pub const PRELOAD_SCRIPT: &str = r#"
     encryptAsync(plaintext) { return callHostWindowAsync("safe-storage-encrypt", plaintext == null ? "" : String(plaintext), false); },
     decrypt(ciphertextBase64) { return callHostWindow("safe-storage-decrypt", ciphertextBase64 == null ? "" : String(ciphertextBase64)); },
     decryptAsync(ciphertextBase64) { return callHostWindowAsync("safe-storage-decrypt", ciphertextBase64 == null ? "" : String(ciphertextBase64), false); },
+  });
+
+  const menuApi = Object.freeze({
+    popup(items, position) {
+      try {
+        const x = position?.x;
+        const y = position?.y;
+        if (!Number.isInteger(x) || !Number.isInteger(y) ||
+            x < 0 || y < 0 || x > 1000000 || y > 1000000) {
+          throw new Error("Invalid native menu position");
+        }
+        const rows = [x + "\t" + y];
+        const flag = (v) => v ? "1" : "0";
+        function add(list, depth) {
+          if (!Array.isArray(list) || !list.length || list.length > 64 || depth > 3) {
+            throw new Error("Invalid native menu structure");
+          }
+          for (const item of list) {
+            if (rows.length > 64 || !item || typeof item !== "object") {
+              throw new Error("Invalid native menu entry");
+            }
+            if (item.type === "separator") {
+              rows.push(depth + "\ts");
+              continue;
+            }
+            const label = item.label;
+            if (typeof label !== "string" || label.length > 256 ||
+                !label.trim() || /[\u0000-\u001f\u007f-\u009f]/.test(label)) {
+              throw new Error("Invalid native menu label");
+            }
+            const enabled = flag(item.enabled !== false);
+            if (item.submenu !== undefined) {
+              rows.push([depth, "m", enabled, label].join("\t"));
+              add(item.submenu, depth + 1);
+              continue;
+            }
+            const id = item.id;
+            if (typeof id !== "string" || !/^[A-Za-z0-9_.-]{1,64}$/.test(id)) {
+              throw new Error("Invalid native menu item id");
+            }
+            rows.push([depth, "i", id, enabled, flag(item.checked === true), label].join("\t"));
+          }
+        }
+        add(items, 0);
+        return callHostWindowAsync("show-native-menu", rows.join("\n"), true);
+      } catch (error) {
+        return Promise.resolve({ ok: false, error: String(error.message || error) });
+      }
+    },
   });
 
   const clipboardApi = Object.freeze({
@@ -1621,6 +1794,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
     __installed: true,
     invoke: callApp,
     invokeAsync: callAppAsync,
+    menu: menuApi,
     on(event, fn) {
       if (typeof fn !== "function") return;
       if (!listeners.has(event)) listeners.set(event, new Set());
@@ -1640,10 +1814,12 @@ pub const PRELOAD_SCRIPT: &str = r#"
     window: windowApi,
     dialog: dialogApi,
     files: filesApi,
+    directoryWatch: directoryWatchApi,
     safeStorage: safeStorageApi,
     clipboard: clipboardApi,
     autostart: autostartApi,
     protocolClient: protocolClientApi,
+    windowMessaging: windowMessagingApi,
     session: sessionApi,
   });
 
@@ -1772,9 +1948,14 @@ pub fn dispatch_script(event: &str, data_json: &str) -> String {
 
 /// Build the script that resolves a pending `Draconium.invokeAsync` /
 /// `*Async` Promise in the preload bridge.
-pub fn resolve_async_script(call_id: u64, ok: bool, payload: &str, is_json: bool) -> String {
+pub fn resolve_async_script(
+    call_id: AsyncCallId,
+    ok: bool,
+    payload: &str,
+    is_json: bool,
+) -> String {
     format!(
-        "window.__draconiumResolveAsync && window.__draconiumResolveAsync({call_id}, {ok}, {}, {is_json});",
+        "window.__draconiumResolveAsync && window.__draconiumResolveAsync(\"{call_id}\", {ok}, {}, {is_json});",
         js_string_literal(payload),
     )
 }
@@ -1784,7 +1965,7 @@ pub fn resolve_async_script(call_id: u64, ok: bool, payload: &str, is_json: bool
 /// before invoking the resolver callback with sensitive reply payloads.
 pub fn resolve_async_script_for_origin(
     initial_url: &str,
-    call_id: u64,
+    call_id: AsyncCallId,
     ok: bool,
     payload: &str,
     is_json: bool,
@@ -1793,6 +1974,25 @@ pub fn resolve_async_script_for_origin(
     let call = resolve_async_script(call_id, ok, payload, is_json);
     Some(format!(
         "(() => {{\n  if (!({guard_expr})) return;\n  {call}\n}})();"
+    ))
+}
+
+/// Dispatch only to the registered document, even if the WebView navigated
+/// within its origin between the native routing check and JS evaluation.
+pub fn window_message_script(
+    initial_url: &str,
+    document_scope: &str,
+    sender: &str,
+    topic: &str,
+    json: &str,
+) -> Option<String> {
+    let guard = origin_js_guard(initial_url)?;
+    Some(format!(
+        "(() => {{ if (!({guard})) return; window.__draconiumReceiveWindowMessage?.({}, {}, {}, {}); }})();",
+        js_string_literal(document_scope),
+        js_string_literal(sender),
+        js_string_literal(topic),
+        js_string_literal(json),
     ))
 }
 
@@ -1812,6 +2012,28 @@ pub fn dispatch_script_for_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DOCUMENT: &str = "0123456789abcdef0123456789abcdef";
+
+    fn test_call(sequence: u32) -> AsyncCallId {
+        AsyncCallId::parse(&format!("{DOCUMENT}.{sequence}")).unwrap()
+    }
+
+    #[test]
+    fn async_call_id_requires_a_canonical_document_and_bounded_sequence() {
+        for n in [1, AsyncCallId::MAX_SEQUENCE] {
+            let wire = format!("{DOCUMENT}.{n}");
+            assert_eq!(AsyncCallId::parse(&wire).unwrap().to_string(), wire);
+        }
+        for sequence in [
+            "0", "01", "-1", "+1", "1.0", "１", "1048577", "12345678", "",
+        ] {
+            assert!(AsyncCallId::parse(&format!("{DOCUMENT}.{sequence}")).is_none());
+        }
+        for document in [&DOCUMENT[1..], "", "0123456789ABCDEF0123456789ABCDEF"] {
+            assert!(AsyncCallId::parse(&format!("{document}.1")).is_none());
+        }
+    }
 
     #[test]
     fn window_commands_parse() {
@@ -2012,26 +2234,26 @@ mod tests {
             BridgeCommand::Window(WindowCommand::ZoomIn)
         );
 
-        let valid_win_async = format!("dn-tok:{token}:dn-window-async:42:capture-png");
+        let valid_win_async = format!("dn-tok:{token}:dn-window-async:{DOCUMENT}.42:capture-png");
         assert_eq!(
             classify_command(&valid_win_async, &token),
             BridgeCommand::WindowAsync {
-                call_id: 42,
+                call_id: test_call(42),
                 command: WindowCommand::CapturePng,
             }
         );
 
-        let valid_app_async = format!("dn-tok:{token}:dn-app-async:7:load_state");
+        let valid_app_async = format!("dn-tok:{token}:dn-app-async:{DOCUMENT}.7:load_state");
         assert_eq!(
             classify_command(&valid_app_async, &token),
             BridgeCommand::AppAsync {
-                call_id: 7,
+                call_id: test_call(7),
                 command: "load_state",
             }
         );
 
         // Zero call_id or unauthenticated async commands must be rejected.
-        let zero_async = format!("dn-tok:{token}:dn-app-async:0:load");
+        let zero_async = format!("dn-tok:{token}:dn-app-async:{DOCUMENT}.0:load");
         assert!(matches!(
             classify_command(&zero_async, &token),
             BridgeCommand::Rejected(_)
@@ -2169,9 +2391,9 @@ mod tests {
         assert!(script.contains("\"window-moved\""));
         assert!(script.contains("JSON.parse"));
 
-        let async_script = resolve_async_script(9, true, "{\"ok\":1}", true);
+        let async_script = resolve_async_script(test_call(9), true, "{\"ok\":1}", true);
         assert!(async_script.starts_with("window.__draconiumResolveAsync"));
-        assert!(async_script.contains("9, true,"));
+        assert!(async_script.contains(&format!(r#""{DOCUMENT}.9", true,"#)));
     }
 
     #[test]
@@ -2355,15 +2577,20 @@ mod tests {
         assert!(unix_preload.contains("\"/tmp/dir-%FF/\""));
         let async_guarded = resolve_async_script_for_origin(
             "dn://app/workspace.html",
-            7,
+            test_call(7),
             true,
             "{\"secret\":1}",
             true,
         )
         .unwrap();
-        assert!(async_guarded.contains("__draconiumResolveAsync(7, true,"));
+        assert!(
+            async_guarded.contains(&format!(r#"__draconiumResolveAsync("{DOCUMENT}.7", true,"#))
+        );
         assert!(async_guarded.contains("dn:\\/\\/app"));
-        assert!(resolve_async_script_for_origin("about:blank", 7, true, "x", false).is_none());
+        assert!(
+            resolve_async_script_for_origin("about:blank", test_call(7), true, "x", false)
+                .is_none()
+        );
         assert!(dispatch_script_for_origin("about:blank", "capture-saved", "{}").is_none());
         assert!(allows_child_window_url(
             "dn://app/child.html",

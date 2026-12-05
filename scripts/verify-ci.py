@@ -274,6 +274,10 @@ def phase_static(verification: Verification) -> None:
     else:
         script = verification.temp_dir / "preload.js"
         script.write_text(preload[2], encoding="utf-8")
+        verification.command(
+            "Preload document isolation and backpressure",
+            ["node", "scripts/verify-bridge.js", str(script)],
+        )
         verification.command("node --check PRELOAD_SCRIPT", ["node", "--check", str(script)])
 
     verification.check("Relative Markdown links", check_markdown_links(root))
@@ -332,7 +336,14 @@ def platform_harness_source(root: Path) -> str:
         "unix_platform": rust_path_literal(root / "crates/draconium-host/src/unix_platform.rs"),
         "platform_services": rust_path_literal(root / "crates/draconium-host/src/platform_services.rs"),
     }
+    feature_modules = ["file_watch", "lifecycle", "native_menu", "transfer", "window_messaging"]
+    feature_declarations = "\n".join(
+        f'#[allow(dead_code)]\n#[path = "{rust_path_literal(root / "crates/draconium-host/src" / (name + ".rs"))}"]\nmod {name};'
+        for name in feature_modules
+    )
     return f'''
+
+{feature_declarations}
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[cfg_attr(target_os = "windows", allow(dead_code))]

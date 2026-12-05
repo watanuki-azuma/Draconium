@@ -29,8 +29,11 @@ pub enum Capability {
     ExternalLinks,
     FileDialogs,
     FileDrop,
+    LargeFileTransfer,
     SafeStorage,
+    DirectoryWatch,
     Notifications,
+    NativeMenus,
     WindowSizing,
     OpacityControl,
     Capture,
@@ -40,6 +43,7 @@ pub enum Capability {
     ProtocolClient,
     SiteData,
     ChildWindows,
+    WindowMessaging,
 }
 
 impl Capability {
@@ -48,8 +52,11 @@ impl Capability {
             Self::ExternalLinks => "external_links",
             Self::FileDialogs => "file_dialogs",
             Self::FileDrop => "file_drop",
+            Self::LargeFileTransfer => "large_file_transfer",
             Self::SafeStorage => "safe_storage",
+            Self::DirectoryWatch => "directory_watch",
             Self::Notifications => "notifications",
+            Self::NativeMenus => "native_menus",
             Self::WindowSizing => "window_sizing",
             Self::OpacityControl => "opacity_control",
             Self::Capture => "capture",
@@ -59,6 +66,7 @@ impl Capability {
             Self::ProtocolClient => "protocol_client",
             Self::SiteData => "site_data",
             Self::ChildWindows => "child_windows",
+            Self::WindowMessaging => "window_messaging",
         }
     }
 }
@@ -69,10 +77,13 @@ pub struct Capabilities {
     pub allow_external_links: bool,
     pub allow_file_dialogs: bool,
     pub allow_file_drop: bool,
+    pub allow_large_file_transfer: bool,
     /// Also allow child windows to read files explicitly dropped into them.
     pub allow_child_file_drop: bool,
     pub allow_safe_storage: bool,
+    pub allow_directory_watch: bool,
     pub allow_notifications: bool,
+    pub allow_native_menus: bool,
     pub allow_window_sizing: bool,
     pub allow_opacity_control: bool,
     pub allow_capture: bool,
@@ -82,6 +93,8 @@ pub struct Capabilities {
     pub allow_protocol_client: bool,
     pub allow_site_data: bool,
     pub allow_child_windows: bool,
+    /// Topics available to explicitly connected primary and child pages.
+    pub window_message_topics: Vec<String>,
     pub allowed_app_commands: AllowedAppCommands,
 }
 
@@ -93,9 +106,12 @@ impl Capabilities {
             allow_external_links: false,
             allow_file_dialogs: false,
             allow_file_drop: false,
+            allow_large_file_transfer: false,
             allow_child_file_drop: false,
+            allow_directory_watch: false,
             allow_safe_storage: false,
             allow_notifications: false,
+            allow_native_menus: false,
             allow_window_sizing: false,
             allow_opacity_control: false,
             allow_capture: false,
@@ -105,6 +121,7 @@ impl Capabilities {
             allow_protocol_client: false,
             allow_site_data: false,
             allow_child_windows: false,
+            window_message_topics: Vec::new(),
             allowed_app_commands: AllowedAppCommands::None,
         }
     }
@@ -120,9 +137,12 @@ impl Capabilities {
             allow_external_links: true,
             allow_file_dialogs: true,
             allow_file_drop: true,
+            allow_large_file_transfer: false,
             allow_child_file_drop: false,
+            allow_directory_watch: false,
             allow_safe_storage: true,
             allow_notifications: true,
+            allow_native_menus: false,
             allow_window_sizing: true,
             allow_opacity_control: true,
             allow_capture: true,
@@ -132,6 +152,7 @@ impl Capabilities {
             allow_protocol_client: false,
             allow_site_data: false,
             allow_child_windows: true,
+            window_message_topics: Vec::new(),
             allowed_app_commands: AllowedAppCommands::None,
         }
     }
@@ -169,6 +190,12 @@ impl Capabilities {
         self
     }
 
+    /// Permit native copy of an authorized file through a user-selected save destination.
+    pub fn with_large_file_transfer(mut self, allow: bool) -> Self {
+        self.allow_large_file_transfer = allow;
+        self
+    }
+
     pub fn with_file_drop(mut self, allow: bool) -> Self {
         self.allow_file_drop = allow;
         self
@@ -177,6 +204,12 @@ impl Capabilities {
     /// Permit child-window drops when file drop is also enabled for the parent.
     pub fn with_child_file_drop(mut self, allow: bool) -> Self {
         self.allow_child_file_drop = allow;
+        self
+    }
+
+    /// Allow the primary page to pick and watch a local folder.
+    pub fn with_directory_watch(mut self, allow: bool) -> Self {
+        self.allow_directory_watch = allow;
         self
     }
 
@@ -192,6 +225,12 @@ impl Capabilities {
 
     pub fn with_window_sizing(mut self, allow: bool) -> Self {
         self.allow_window_sizing = allow;
+        self
+    }
+
+    /// Opt into app-defined native popup menus for this app and its attenuated children.
+    pub fn with_native_menus(mut self, allow: bool) -> Self {
+        self.allow_native_menus = allow;
         self
     }
 
@@ -231,6 +270,40 @@ impl Capabilities {
         self
     }
 
+    /// Enable explicitly named JSON message topics between a primary page and its children.
+    pub fn with_window_message_topics<I, S>(mut self, topics: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.window_message_topics = topics
+            .into_iter()
+            .filter_map(|topic| {
+                let topic = topic.as_ref();
+                Self::valid_window_message_topic(topic).then(|| topic.to_owned())
+            })
+            .collect();
+        self.window_message_topics.sort_unstable();
+        self.window_message_topics.dedup();
+        self
+    }
+
+    pub(crate) fn valid_window_message_topic(topic: &str) -> bool {
+        !topic.is_empty()
+            && topic.len() <= 64
+            && topic
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    }
+
+    pub(crate) fn permits_window_message_topic(&self, topic: &str) -> bool {
+        Self::valid_window_message_topic(topic)
+            && self
+                .window_message_topics
+                .iter()
+                .any(|allowed| allowed == topic)
+    }
+
     /// Produce an attenuated capability set for child windows (`window.open`
     /// or `Draconium.window.openChild`), stripping sensitive OS persistence,
     /// DPAPI, registry, file-picker, clipboard, and app-command privileges.
@@ -240,9 +313,12 @@ impl Capabilities {
             allow_external_links: self.allow_external_links,
             allow_file_dialogs: false,
             allow_file_drop: self.allow_file_drop && self.allow_child_file_drop,
+            allow_large_file_transfer: false,
             allow_child_file_drop: false,
+            allow_directory_watch: false,
             allow_safe_storage: false,
             allow_notifications: self.allow_notifications,
+            allow_native_menus: self.allow_native_menus,
             allow_window_sizing: self.allow_window_sizing,
             allow_opacity_control: false,
             allow_capture: false,
@@ -252,6 +328,7 @@ impl Capabilities {
             allow_protocol_client: false,
             allow_site_data: false,
             allow_child_windows: false,
+            window_message_topics: self.window_message_topics.clone(),
             allowed_app_commands: AllowedAppCommands::None,
         }
     }
@@ -262,8 +339,11 @@ impl Capabilities {
             Capability::ExternalLinks => self.allow_external_links,
             Capability::FileDialogs => self.allow_file_dialogs,
             Capability::FileDrop => self.allow_file_drop,
+            Capability::LargeFileTransfer => self.allow_large_file_transfer,
             Capability::SafeStorage => self.allow_safe_storage,
+            Capability::DirectoryWatch => self.allow_directory_watch,
             Capability::Notifications => self.allow_notifications,
+            Capability::NativeMenus => self.allow_native_menus,
             Capability::WindowSizing => self.allow_window_sizing,
             Capability::OpacityControl => self.allow_opacity_control,
             Capability::Capture => self.allow_capture,
@@ -273,6 +353,7 @@ impl Capabilities {
             Capability::ProtocolClient => self.allow_protocol_client,
             Capability::SiteData => self.allow_site_data,
             Capability::ChildWindows => self.allow_child_windows,
+            Capability::WindowMessaging => !self.window_message_topics.is_empty(),
         };
         if allowed { Ok(()) } else { Err(cap.as_str()) }
     }
@@ -307,7 +388,14 @@ impl Capabilities {
                     Err("file_access")
                 }
             }
+            "file-copy-to" => {
+                self.check(Capability::LargeFileTransfer)?;
+                self.check(Capability::FileDialogs)
+            }
             "safe-storage-encrypt" | "safe-storage-decrypt" => self.check(Capability::SafeStorage),
+            "directory-watch-start" | "directory-watch-poll" | "directory-watch-stop" => {
+                self.check(Capability::DirectoryWatch)
+            }
             "notify" | "request-user-attention" => self.check(Capability::Notifications),
             "clipboard-read-text" | "clipboard-read-html" | "clipboard-read-image" => {
                 self.check(Capability::ClipboardRead)
@@ -317,6 +405,7 @@ impl Capabilities {
             | "clipboard-write-image"
             | "clipboard-clear" => self.check(Capability::ClipboardWrite),
             "autostart-get" | "autostart-set" => self.check(Capability::Autostart),
+            "show-native-menu" => self.check(Capability::NativeMenus),
             "protocol-client-set" | "protocol-client-remove" => {
                 self.check(Capability::ProtocolClient)
             }
@@ -325,6 +414,9 @@ impl Capabilities {
             | "session-clear-cookies"
             | "session-clear-cache" => self.check(Capability::SiteData),
             "open-child-window" => self.check(Capability::ChildWindows),
+            "window-message-connect" | "window-message-peers" | "window-message-send" => {
+                self.check(Capability::WindowMessaging)
+            }
             _ => Err("unknown_window_command"),
         }
     }
@@ -354,10 +446,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn window_message_topics_are_opt_in_and_exact() {
+        assert_eq!(
+            Capabilities::standard_desktop().check_window_command_name("window-message-send"),
+            Err("window_messaging")
+        );
+        let parent = Capabilities::restricted().with_window_message_topics([
+            "inspect.ready",
+            "inspect.ready",
+            "invalid topic",
+        ]);
+        for caps in [&parent, &parent.attenuate_for_child()] {
+            assert!(
+                caps.check_window_command_name("window-message-connect")
+                    .is_ok()
+            );
+            assert!(caps.permits_window_message_topic("inspect.ready"));
+            assert!(!caps.permits_window_message_topic("inspect"));
+            assert!(!caps.permits_window_message_topic("invalid topic"));
+            assert_eq!(caps.window_message_topics.len(), 1);
+        }
+    }
+
+    #[test]
+    fn draft_commands_follow_default_denial_and_child_attenuation() {
+        let parent = Capabilities::standard_desktop()
+            .with_directory_watch(true)
+            .with_large_file_transfer(true)
+            .with_native_menus(true)
+            .with_window_message_topics(["topic"]);
+        let child = parent.attenuate_for_child();
+        for (command, child_allowed) in [
+            ("file-copy-to", false),
+            ("directory-watch-start", false),
+            ("directory-watch-poll", false),
+            ("directory-watch-stop", false),
+            ("show-native-menu", true),
+            ("window-message-connect", true),
+            ("window-message-peers", true),
+            ("window-message-send", true),
+        ] {
+            assert!(
+                Capabilities::restricted()
+                    .check_window_command_name(command)
+                    .is_err()
+            );
+            assert!(
+                Capabilities::standard_desktop()
+                    .check_window_command_name(command)
+                    .is_err()
+            );
+            assert!(parent.check_window_command_name(command).is_ok());
+            assert_eq!(
+                child.check_window_command_name(command).is_ok(),
+                child_allowed
+            );
+        }
+        assert_eq!(
+            parent
+                .clone()
+                .with_file_dialogs(false)
+                .check_window_command_name("file-copy-to"),
+            Err("file_dialogs")
+        );
+        assert!(Capabilities::valid_window_message_topic(&"z".repeat(64)));
+        assert!(!Capabilities::valid_window_message_topic(&"z".repeat(65)));
+    }
+
+    #[test]
     fn single_command_builder_uses_the_whole_name() {
         let caps = Capabilities::restricted().with_app_command("save_note");
         assert!(caps.check_app_command("save_note").is_ok());
         assert!(caps.check_app_command("s").is_err());
+    }
+
+    #[test]
+    fn native_menus_require_explicit_opt_in() {
+        let base = Capabilities::standard_desktop();
+        assert_eq!(
+            base.check_window_command_name("show-native-menu"),
+            Err("native_menus")
+        );
+        let enabled = base.with_native_menus(true);
+        assert!(
+            enabled
+                .check_window_command_name("show-native-menu")
+                .is_ok()
+        );
+        let child = enabled.attenuate_for_child();
+        assert!(child.check_window_command_name("show-native-menu").is_ok());
+        assert!(!child.allow_file_dialogs);
     }
 
     #[test]
@@ -513,6 +691,22 @@ mod tests {
     }
 
     #[test]
+    fn large_file_transfer_is_opt_in_with_dialogs_and_never_inherited() {
+        let default = Capabilities::standard_desktop();
+        assert!(default.check_window_command_name("file-copy-to").is_err());
+        let transfer = Capabilities::restricted().with_large_file_transfer(true);
+        assert!(transfer.check_window_command_name("file-copy-to").is_err());
+        let enabled = transfer.with_file_dialogs(true);
+        assert!(enabled.check_window_command_name("file-copy-to").is_ok());
+        assert!(
+            enabled
+                .attenuate_for_child()
+                .check_window_command_name("file-copy-to")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn attenuate_for_child_strips_sensitive_privileges() {
         let parent = Capabilities::standard_desktop()
             .with_autostart(true)
@@ -569,5 +763,25 @@ mod tests {
                 .is_err()
         );
         assert!(child.check_app_command("list_notes").is_err());
+    }
+
+    #[test]
+    fn directory_watch_is_opt_in_and_never_inherited() {
+        for command in [
+            "directory-watch-start",
+            "directory-watch-poll",
+            "directory-watch-stop",
+        ] {
+            let standard = Capabilities::standard_desktop();
+            assert!(standard.check_window_command_name(command).is_err());
+            let enabled = standard.with_directory_watch(true);
+            assert!(enabled.check_window_command_name(command).is_ok());
+            assert!(
+                enabled
+                    .attenuate_for_child()
+                    .check_window_command_name(command)
+                    .is_err()
+            );
+        }
     }
 }

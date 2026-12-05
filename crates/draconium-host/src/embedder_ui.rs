@@ -13,6 +13,35 @@
 
 use std::path::PathBuf;
 
+#[cfg(any(windows, test))]
+const MAX_TEXT_CHARS: usize = 600;
+
+#[cfg(any(windows, test))]
+pub(crate) fn encode_tooltip_text(text: &str) -> Option<Vec<u16>> {
+    let label: String = text
+        .chars()
+        .take(MAX_TEXT_CHARS)
+        .map(|c| match c {
+            '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
+            c if !crate::native_menu::is_native_label_character(c) => '\u{FFFD}',
+            c => c,
+        })
+        .collect();
+    let label = label.trim();
+    (!label.is_empty()).then(|| label.encode_utf16().chain([0]).collect())
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn tooltip_tracking_position(x: i32, y: i32, scale: f64) -> Option<isize> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let scale = scale.clamp(0.5, 8.0);
+    let x = i16::try_from(x.saturating_add((12.0 * scale).round() as i32)).ok()?;
+    let y = i16::try_from(y.saturating_add((20.0 * scale).round() as i32)).ok()?;
+    Some((u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize)
+}
+
 /// A single entry in a native popup menu (shared by `ContextMenu` and
 /// `SelectElement`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,6 +265,7 @@ mod win32 {
     const MF_GRAYED: u32 = 0x0000_0001;
     const MF_DISABLED: u32 = 0x0000_0002;
     const MF_CHECKED: u32 = 0x0000_0008;
+    const MF_POPUP: u32 = 0x0000_0010;
     const MF_SEPARATOR: u32 = 0x0000_0800;
 
     const TPM_LEFTALIGN: u32 = 0x0000_0000;
@@ -321,6 +351,9 @@ mod win32 {
         fn DestroyMenu(hmenu: Hmenu) -> i32;
         fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn GetForegroundWindow() -> Hwnd;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
         fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
     }
 
@@ -557,6 +590,116 @@ mod win32 {
         }
     }
 
+    pub(super) fn show_app_popup_menu(
+        hwnd: Hwnd,
+        client_x: i32,
+        client_y: i32,
+        entries: &[crate::native_menu::Entry],
+    ) -> Result<Option<String>, &'static str> {
+        use crate::native_menu::Entry;
+
+        struct OwnedMenu(Hmenu);
+        impl Drop for OwnedMenu {
+            fn drop(&mut self) {
+                // SAFETY: This guard owns a live HMENU.
+                unsafe { DestroyMenu(self.0) };
+            }
+        }
+
+        fn build<'a>(
+            entries: &'a [Entry],
+            ids: &mut Vec<Option<&'a str>>,
+            parent_enabled: bool,
+        ) -> Result<OwnedMenu, &'static str> {
+            // SAFETY: Menu operations are on the window's UI thread. Win32
+            // copies supplied label strings and takes ownership of each
+            // submenu only after successful insertion.
+            unsafe {
+                let handle = CreatePopupMenu();
+                if handle.is_null() {
+                    return Err("could not create native menu");
+                }
+                let menu = OwnedMenu(handle);
+                for entry in entries {
+                    let added = match entry {
+                        Entry::Separator => AppendMenuW(menu.0, MF_SEPARATOR, 0, ptr::null()),
+                        Entry::Item {
+                            id,
+                            label,
+                            enabled,
+                            checked,
+                        } => {
+                            let mut flags = MF_STRING;
+                            if !*enabled {
+                                flags |= MF_GRAYED;
+                            }
+                            if *checked {
+                                flags |= MF_CHECKED;
+                            }
+                            ids.push((parent_enabled && *enabled).then_some(id.as_str()));
+                            let label = encode_wide_nul(&label.replace('&', "&&"));
+                            AppendMenuW(menu.0, flags, ids.len(), label.as_ptr())
+                        }
+                        Entry::Submenu {
+                            label,
+                            enabled,
+                            entries,
+                        } => {
+                            let child = build(entries, ids, parent_enabled && *enabled)?;
+                            let flags = MF_POPUP | if *enabled { 0 } else { MF_GRAYED };
+                            let label = encode_wide_nul(&label.replace('&', "&&"));
+                            let result =
+                                AppendMenuW(menu.0, flags, child.0 as usize, label.as_ptr());
+                            if result != 0 {
+                                std::mem::forget(child);
+                            }
+                            result
+                        }
+                    };
+                    if added == 0 {
+                        return Err("could not populate native menu");
+                    }
+                }
+                Ok(menu)
+            }
+        }
+
+        if hwnd == 0 {
+            return Err("native menu requires a valid window");
+        }
+        let mut ids = Vec::new();
+        let menu = build(entries, &mut ids, true)?;
+        let mut point = Point {
+            x: client_x,
+            y: client_y,
+        };
+        // SAFETY: The owner HWND is the calling WebView's window and the
+        // menu stays alive for the whole blocking Win32 tracking call.
+        let selected = unsafe {
+            if GetForegroundWindow() != hwnd || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return Err("native menu requires a visible foreground window");
+            }
+            if ClientToScreen(hwnd, &mut point) == 0 {
+                return Err("could not locate native menu anchor");
+            }
+            let result = TrackPopupMenuEx(
+                menu.0,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                hwnd,
+                ptr::null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            result
+        };
+
+        Ok((selected > 0)
+            .then(|| ids.get(selected as usize - 1).copied().flatten())
+            .flatten()
+            .map(str::to_owned))
+    }
+
     pub fn show_open_file_dialog(
         hwnd: Hwnd,
         extensions: &[String],
@@ -779,6 +922,27 @@ pub fn show_popup_menu(
     }
 }
 
+pub(crate) fn show_app_popup_menu(
+    hwnd: isize,
+    x: i32,
+    y: i32,
+    entries: &[crate::native_menu::Entry],
+    non_interactive: bool,
+) -> Result<Option<String>, &'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        if non_interactive {
+            return Ok(None);
+        }
+        win32::show_app_popup_menu(hwnd, x, y, entries)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd, x, y, entries, non_interactive);
+        Err("native application menus are not supported on this OS")
+    }
+}
+
 /// Show a native file-open dialog. Cancellation and dialog failures are distinct.
 pub fn show_open_file_dialog(
     hwnd: isize,
@@ -907,6 +1071,31 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_is_bounded_utf16_with_one_terminator() {
+        assert!(encode_tooltip_text(" \n\u{2028}").is_none());
+        let units = encode_tooltip_text("A\0\u{202e}\n界").unwrap();
+        assert_eq!(
+            units,
+            "A�� 界".encode_utf16().chain([0]).collect::<Vec<_>>()
+        );
+        let many = encode_tooltip_text(&("😀".repeat(MAX_TEXT_CHARS) + "X")).unwrap();
+        assert_eq!(many.len(), 2 * MAX_TEXT_CHARS + 1);
+        assert_eq!(many.last(), Some(&0));
+    }
+
+    #[test]
+    fn tracking_coordinates_must_fit_signed_words() {
+        assert!(
+            tooltip_tracking_position(i32::from(i16::MAX) - 12, i32::from(i16::MIN) - 20, 1.0)
+                .is_some()
+        );
+        assert!(tooltip_tracking_position(i32::from(i16::MAX) - 11, 0, 1.0).is_none());
+        assert!(tooltip_tracking_position(0, i32::from(i16::MIN) - 21, 1.0).is_none());
+        assert!(tooltip_tracking_position(0, 0, f64::NAN).is_none());
+        assert!(tooltip_tracking_position(i32::MAX, 0, 8.0).is_none());
+    }
 
     #[test]
     fn wide_encoding_strips_interior_nuls_and_terminates() {

@@ -4,6 +4,8 @@ Draconium's host layer lives in the standalone library crate [`crates/draconium-
 
 See [`crates/draconium-host/examples/hello.rs`](../crates/draconium-host/examples/hello.rs) for a complete minimal standalone example.
 
+See the [host security boundaries and verification matrix](security-boundaries.md) for the six draft features.
+
 ---
 
 ## 1. Adding `draconium-host` to a Project

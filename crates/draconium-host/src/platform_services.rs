@@ -17,6 +17,7 @@
 //! are unit-tested on any OS via `rustc --edition 2024 --test`.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,7 +30,7 @@ pub const MAX_CAPABILITY_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 /// Hard cap on clipboard/export image dimensions (4096 x 4096 pixels).
 pub const MAX_CLIPBOARD_IMAGE_PIXELS: usize = 4096 * 4096;
-/// Maximum number of active file tokens kept in memory per host session.
+/// Maximum number of active file tokens kept in memory per WebView document.
 pub(crate) const MAX_CAPABILITY_TOKENS: usize = 64;
 /// Maximum number of `.crash.json` reports retained in the crash directory.
 const MAX_CRASH_REPORTS: usize = 10;
@@ -373,6 +374,12 @@ impl FileAccessRegistry {
         }
     }
 
+    /// Release all file grants when a WebView leaves the granting document.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
     /// Register a user-approved file path and return its capability token.
     ///
     /// The token carries a fresh 64-bit random component per registration
@@ -439,7 +446,12 @@ impl FileAccessRegistry {
                 MAX_CAPABILITY_FILE_BYTES / (1024 * 1024)
             ));
         }
-        let bytes = std::fs::read(path).map_err(|err| format!("ファイル読み込み失敗: {err}"))?;
+        let file =
+            std::fs::File::open(path).map_err(|err| format!("ファイル読み込み失敗: {err}"))?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_CAPABILITY_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("ファイル読み込み失敗: {err}"))?;
         if bytes.len() > MAX_CAPABILITY_FILE_BYTES {
             return Err("ファイルサイズが上限を超えています".to_owned());
         }
@@ -2644,6 +2656,41 @@ mod tests {
         for tok in tokens {
             assert!(batch_reg.resolve_path(&tok).is_ok());
         }
+    }
+
+    #[test]
+    fn clearing_document_file_grants_invalidates_only_that_registry() {
+        let path = PathBuf::from("selected.txt");
+        let mut view = FileAccessRegistry::new();
+        let mut other_view = FileAccessRegistry::new();
+        let old = view.register(path.clone());
+        let other = other_view.register(path.clone());
+        assert!(other_view.resolve_path(&old).is_err());
+        view.clear();
+        assert!(view.resolve_path(&old).is_err());
+        let current = view.register(path.clone());
+        assert_ne!(current, old);
+        assert_eq!(other_view.resolve_path(&other), Ok(path));
+    }
+
+    #[test]
+    fn capability_reads_stop_at_the_bridge_size_limit() {
+        let path = std::env::temp_dir().join(format!("dn-cap-size-test-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut grants = FileAccessRegistry::new();
+        let token = grants.register(path.clone());
+        for len in [MAX_CAPABILITY_FILE_BYTES - 1, MAX_CAPABILITY_FILE_BYTES] {
+            file.set_len(len as u64).unwrap();
+            assert_eq!(grants.read_bytes(&token).unwrap().len(), len);
+        }
+        file.set_len(MAX_CAPABILITY_FILE_BYTES as u64 + 1).unwrap();
+        assert!(grants.read_bytes(&token).is_err());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

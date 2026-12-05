@@ -50,23 +50,31 @@
 //! }
 //! ```
 
+mod native_menu;
+
 mod bridge;
 mod dn_protocol;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod embedder_ui;
+mod file_watch;
 mod host;
 mod input;
 #[doc(hidden)]
 pub mod json;
+#[cfg(target_os = "windows")]
+mod native_tooltip;
 mod platform_capabilities;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod platform_services;
 mod policy;
 mod protocol;
+mod transfer;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod tray;
 mod unix_platform;
 mod window_state;
+
+mod lifecycle;
 
 pub use url::Url;
 
