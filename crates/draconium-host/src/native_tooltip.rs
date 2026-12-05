@@ -74,7 +74,7 @@ unsafe extern "system" {
         width: i32,
         height: i32,
         owner: isize,
-        menu: isize,
+        menu: *mut c_void,
         instance: isize,
         param: *mut c_void,
     ) -> isize;
@@ -142,7 +142,7 @@ impl NativeTooltip {
                 0,
                 0,
                 owner,
-                0,
+                ptr::null_mut(),
                 0,
                 ptr::null_mut(),
             );
