@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Document Summary Preview</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="child.mjs"></script>
+</head>
+<body>
+  <main class="shell preview-shell">
+    <p class="eyebrow">DRACONIUM / CHILD WINDOW</p>
+    <h1>Document summary</h1>
+    <p>The editor sends only character and line counts. This window never receives document text or a file path.</p>
+    <section class="readout" aria-label="Editor analysis">
+      <span class="readout-label">Host analysis</span>
+      <output id="summary">Waiting for the editor…</output>
+    </section>
+    <p id="preview-status" class="status" role="status" aria-live="polite">Connecting…</p>
+    <div class="toolbar" role="group" aria-label="Preview actions">
+      <button id="refresh-summary" type="button">Refresh summary</button>
+      <button id="close-child" type="button">Close this window</button>
+    </div>
+  </main>
+</body>
+</html>

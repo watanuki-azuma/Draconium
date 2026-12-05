@@ -1,6 +1,6 @@
-//! Windows OS integration & engine-gap host primitives.
+//! Desktop services, shared helpers, and the native Windows backend.
 //!
-//! Bridges capabilities that Servo 0.8.0 / winit 0.30 do not provide directly:
+//! Bridges capabilities that Servo / winit 0.30 do not provide directly:
 //! - Win11 DWM rounded corners & dark titlebar (`DwmSetWindowAttribute`)
 //! - Layered window opacity & click-through (`SetLayeredWindowAttributes`, `WS_EX_TRANSPARENT`)
 //! - Windows system theme detection (`AppsUseLightTheme` via `RegGetValueW`)
@@ -17,8 +17,11 @@
 //! are unit-tested on any OS via `rustc --edition 2024 --test`.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::json::json_string;
 
 /// Hard cap on capability-scoped file reads (16 MiB) so a huge dropped file
 /// cannot exhaust memory inside the JS bridge.
@@ -27,8 +30,8 @@ pub const MAX_CAPABILITY_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 /// Hard cap on clipboard/export image dimensions (4096 x 4096 pixels).
 pub const MAX_CLIPBOARD_IMAGE_PIXELS: usize = 4096 * 4096;
-/// Maximum number of active file tokens kept in memory per host session.
-const MAX_CAPABILITY_TOKENS: usize = 64;
+/// Maximum number of active file tokens kept in memory per WebView document.
+pub(crate) const MAX_CAPABILITY_TOKENS: usize = 64;
 /// Maximum number of `.crash.json` reports retained in the crash directory.
 const MAX_CRASH_REPORTS: usize = 10;
 
@@ -43,27 +46,6 @@ pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
 pub const MOD_NOREPEAT: u32 = 0x4000;
-
-/// Escape a string as a JSON string literal (including surrounding quotes).
-pub fn json_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
-}
 
 /// Convert a requested opacity (`0.0..=1.0`) into a Win32 alpha byte.
 ///
@@ -202,91 +184,89 @@ pub fn validate_devtools_addr(raw: &str) -> Result<String, String> {
 /// RFC 4648 standard base64 encoder (dependency-free).
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let triple = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 6) & 0x3f) as usize]);
+        out.push(TABLE[(triple & 0x3f) as usize]);
     }
-    out
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let b0 = u32::from(rem[0]);
+        let b1 = if rem.len() > 1 { u32::from(rem[1]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize]);
+        out.push(if rem.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize]
+        } else {
+            b'='
+        });
+        out.push(b'=');
+    }
+    String::from_utf8(out).expect("base64 output is valid ASCII")
 }
 
 /// RFC 4648 standard base64 decoder with a strict decoded-size cap.
 pub fn base64_decode(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut vals = Vec::<u8>::new();
+    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3).min(max_bytes));
+    let mut group = [0u8; 4];
+    let mut group_len = 0usize;
     let mut pad_count = 0usize;
     let mut saw_pad = false;
+
     for byte in input.bytes() {
         if byte.is_ascii_whitespace() {
             continue;
         }
-        if byte == b'=' {
+        let v = if byte == b'=' {
             saw_pad = true;
             pad_count += 1;
-            vals.push(0);
-            continue;
-        }
-        if saw_pad {
-            return Err("base64 パディングの後に文字があります".to_owned());
-        }
-        let v = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err("base64 に不正な文字が含まれています".to_owned()),
+            if pad_count > 2 {
+                return Err("base64 の長さが不正です".to_owned());
+            }
+            0
+        } else {
+            if saw_pad {
+                return Err("base64 パディングの後に文字があります".to_owned());
+            }
+            match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err("base64 に不正な文字が含まれています".to_owned()),
+            }
         };
-        vals.push(v);
-        if (vals.len() / 4) * 3 > max_bytes + 3 {
-            return Err("データサイズが上限を超えています".to_owned());
+        group[group_len] = v;
+        group_len += 1;
+        if group_len == 4 {
+            let emit = 3 - pad_count;
+            if out.len().saturating_add(emit) > max_bytes {
+                return Err("データサイズが上限を超えています".to_owned());
+            }
+            let n = (u32::from(group[0]) << 18)
+                | (u32::from(group[1]) << 12)
+                | (u32::from(group[2]) << 6)
+                | u32::from(group[3]);
+            if emit >= 1 {
+                out.push(((n >> 16) & 0xff) as u8);
+            }
+            if emit >= 2 {
+                out.push(((n >> 8) & 0xff) as u8);
+            }
+            if emit == 3 {
+                out.push((n & 0xff) as u8);
+            }
+            group_len = 0;
         }
     }
-    if vals.len() % 4 != 0 || pad_count > 2 {
+    if group_len != 0 {
         return Err("base64 の長さが不正です".to_owned());
-    }
-    if vals.is_empty() {
-        return Ok(Vec::new());
-    }
-    let decoded_len = (vals.len() / 4) * 3 - pad_count;
-    if decoded_len > max_bytes {
-        return Err("データサイズが上限を超えています".to_owned());
-    }
-    let mut out = Vec::with_capacity(decoded_len);
-    for (idx, chunk) in vals.chunks_exact(4).enumerate() {
-        let is_last = idx + 1 == vals.len() / 4;
-        let n = (u32::from(chunk[0]) << 18)
-            | (u32::from(chunk[1]) << 12)
-            | (u32::from(chunk[2]) << 6)
-            | u32::from(chunk[3]);
-        out.push(((n >> 16) & 0xff) as u8);
-        if !is_last || pad_count < 2 {
-            out.push(((n >> 8) & 0xff) as u8);
-        }
-        if !is_last || pad_count == 0 {
-            out.push((n & 0xff) as u8);
-        }
     }
     Ok(out)
 }
@@ -393,6 +373,12 @@ impl FileAccessRegistry {
         }
     }
 
+    /// Release all file grants when a WebView leaves the granting document.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
     /// Register a user-approved file path and return its capability token.
     ///
     /// The token carries a fresh 64-bit random component per registration
@@ -459,7 +445,12 @@ impl FileAccessRegistry {
                 MAX_CAPABILITY_FILE_BYTES / (1024 * 1024)
             ));
         }
-        let bytes = std::fs::read(path).map_err(|err| format!("ファイル読み込み失敗: {err}"))?;
+        let file =
+            std::fs::File::open(path).map_err(|err| format!("ファイル読み込み失敗: {err}"))?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_CAPABILITY_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("ファイル読み込み失敗: {err}"))?;
         if bytes.len() > MAX_CAPABILITY_FILE_BYTES {
             return Err("ファイルサイズが上限を超えています".to_owned());
         }
@@ -726,28 +717,53 @@ pub fn decode_bmp_to_dib(bmp: &[u8]) -> Result<Vec<u8>, String> {
     Ok(dib.to_vec())
 }
 
+const MOD_ADLER: u32 = 65_521;
+
+fn adler32_update(a: &mut u32, b: &mut u32, data: &[u8]) {
+    // 5,552 bytes is the largest chunk guaranteed not to overflow u32 before modulo.
+    for chunk in data.chunks(5_552) {
+        let mut s1 = *a;
+        let mut s2 = *b;
+        for &byte in chunk {
+            s1 += u32::from(byte);
+            s2 += s1;
+        }
+        *a = s1 % MOD_ADLER;
+        *b = s2 % MOD_ADLER;
+    }
+}
+
 fn adler32(data: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65_521;
     let mut a = 1u32;
     let mut b = 0u32;
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
-    }
+    adler32_update(&mut a, &mut b, data);
     (b << 16) | a
 }
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 1) != 0 {
+                0xedb8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -759,9 +775,10 @@ fn zlib_compress_stored(raw: &[u8]) -> Vec<u8> {
     if raw.is_empty() {
         out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
     } else {
-        let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let bfinal = u8::from(idx + 1 == chunks.len());
+        for idx in 0..num_blocks {
+            let start = idx * 65_535;
+            let chunk = &raw[start..(start + 65_535).min(raw.len())];
+            let bfinal = u8::from(idx + 1 == num_blocks);
             let len = chunk.len() as u16;
             let nlen = !len;
             out.push(bfinal);
@@ -796,21 +813,67 @@ pub fn encode_rgba_as_stored_png(width: u32, height: u32, rgba: &[u8]) -> Result
         return Err("PNG RGBA バッファサイズが不整合です".to_owned());
     }
     let row_bytes = (width as usize) * 4;
-    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for y in 0..height as usize {
-        raw_scanlines.push(0x00); // Filter type 0 (None)
-        raw_scanlines.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
-    }
-    let idat = zlib_compress_stored(&raw_scanlines);
+    let raw_len = (row_bytes + 1) * (height as usize);
+    let num_blocks = raw_len.div_ceil(65_535).max(1);
+    let idat_len = 2 + num_blocks * 5 + raw_len + 4;
 
-    let mut png = Vec::with_capacity(64 + idat.len());
+    let mut png = Vec::with_capacity(8 + 25 + 12 + idat_len + 12);
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, non-interlaced
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8..13].copy_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, non-interlaced
     write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &idat);
+
+    png.extend_from_slice(&(idat_len as u32).to_be_bytes());
+    let crc_start = png.len();
+    png.extend_from_slice(b"IDAT");
+    png.extend_from_slice(&[0x78, 0x01]);
+
+    let mut remaining_total = raw_len;
+    let mut block_remaining = 0usize;
+    let mut adler_a = 1u32;
+    let mut adler_b = 0u32;
+
+    let begin_block = |out: &mut Vec<u8>, total_left: usize| -> usize {
+        let chunk_len = total_left.min(65_535);
+        let bfinal = u8::from(chunk_len == total_left);
+        let len = chunk_len as u16;
+        let nlen = !len;
+        out.push(bfinal);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        chunk_len
+    };
+
+    for y in 0..height as usize {
+        if block_remaining == 0 {
+            block_remaining = begin_block(&mut png, remaining_total);
+        }
+        png.push(0x00); // Filter type 0 (None)
+        adler32_update(&mut adler_a, &mut adler_b, &[0x00]);
+        block_remaining -= 1;
+        remaining_total -= 1;
+
+        let mut row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        while !row.is_empty() {
+            if block_remaining == 0 {
+                block_remaining = begin_block(&mut png, remaining_total);
+            }
+            let take = row.len().min(block_remaining);
+            let slice = &row[..take];
+            png.extend_from_slice(slice);
+            adler32_update(&mut adler_a, &mut adler_b, slice);
+            block_remaining -= take;
+            remaining_total -= take;
+            row = &row[take..];
+        }
+    }
+
+    let adler = (adler_b << 16) | adler_a;
+    png.extend_from_slice(&adler.to_be_bytes());
+    let crc = crc32(&png[crc_start..]);
+    png.extend_from_slice(&crc.to_be_bytes());
     write_png_chunk(&mut png, b"IEND", &[]);
     Ok(png)
 }
@@ -894,10 +957,24 @@ pub fn capture_desktop_image_json() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         let (width, height, mut rgba) = win32::capture_primary_display_rgba()?;
-        normalize_bgra_to_rgba(&mut rgba);
         let factor = capture_downscale_factor(width, height);
-        let (width, height, rgba) = downscale_rgba(width, height, &rgba, factor)?;
-        let png = encode_rgba_as_stored_png(width, height, &rgba)?;
+        let (width, height, png) = if factor == 1 {
+            normalize_bgra_to_rgba(&mut rgba);
+            (
+                width,
+                height,
+                encode_rgba_as_stored_png(width, height, &rgba)?,
+            )
+        } else {
+            let (scaled_w, scaled_h, mut scaled) = downscale_rgba(width, height, &rgba, factor)?;
+            drop(rgba);
+            normalize_bgra_to_rgba(&mut scaled);
+            (
+                scaled_w,
+                scaled_h,
+                encode_rgba_as_stored_png(scaled_w, scaled_h, &scaled)?,
+            )
+        };
         let b64 = base64_encode(&png);
         Ok(format!(
             "{{\"width\":{width},\"height\":{height},\"scale\":{factor},\"pngBase64\":\"{b64}\"}}"
@@ -1107,7 +1184,33 @@ pub fn sanitize_instance_tag(tag: &str) -> String {
 
 /// Compute the scoped Win32 window class/title name for a given instance tag.
 pub fn instance_window_name(tag: &str) -> String {
-    format!("Draconium.TrayWindow.{}", sanitize_instance_tag(tag))
+    let mutex_name = instance_mutex_name(tag);
+    format!(
+        "Draconium.TrayWindow.{}.{:016x}",
+        sanitize_instance_tag(&mutex_name),
+        crate::unix_platform::stable_identifier_hash(&mutex_name)
+    )
+}
+
+fn instance_mutex_name(tag: &str) -> String {
+    let (scope, name) = if let Some(name) = tag.strip_prefix("Global\\") {
+        ("Global", name)
+    } else {
+        ("Local", tag.strip_prefix("Local\\").unwrap_or(tag))
+    };
+    if !name.is_empty()
+        && name.len() <= 240
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return format!("{scope}\\{name}");
+    }
+    format!(
+        "{scope}\\Draconium.Instance~{}.{:016x}",
+        sanitize_instance_tag(name),
+        crate::unix_platform::stable_identifier_hash(name)
+    )
 }
 
 /// Build the compact JSON payload sent from a second instance to the primary
@@ -1192,22 +1295,79 @@ impl CrashReport {
     }
 }
 
-/// Write a [`CrashReport`] as `<dir>/crash-<ts>-<pid>.crash.json` and prune
+/// Pick a per-user state directory on supported desktop platforms.
+pub(crate) fn default_crash_dir() -> PathBuf {
+    let absolute_env = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let state_dir = if cfg!(windows) {
+        absolute_env("LOCALAPPDATA").map(|dir| dir.join("Draconium"))
+    } else if cfg!(target_os = "macos") {
+        absolute_env("HOME").map(|home| home.join("Library/Application Support/Draconium"))
+    } else {
+        absolute_env("XDG_STATE_HOME")
+            .or_else(|| absolute_env("HOME").map(|home| home.join(".local/state")))
+            .map(|dir| dir.join("draconium"))
+    };
+    if let Some(dir) = state_dir {
+        return dir.join("crashes");
+    }
+    let mut nonce = [0u8; 16];
+    if fill_os_random(&mut nonce) {
+        std::env::temp_dir().join(format!(
+            "draconium-crashes-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ))
+    } else {
+        PathBuf::new()
+    }
+}
+
+/// Write a [`CrashReport`] to a new `*.crash.json` file and prune
 /// older reports beyond `MAX_CRASH_REPORTS`.
 pub fn write_crash_report(dir: &Path, report: &CrashReport) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir)
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    if dir.as_os_str().is_empty() {
+        return Err("No private crash report directory is available".to_owned());
+    }
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(true);
+    let mut file_options = std::fs::OpenOptions::new();
+    file_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        directory.mode(0o700);
+        file_options.mode(0o600);
+    }
+    directory
+        .create(dir)
         .map_err(|err| format!("クラッシュレポート保存先作成失敗: {err}"))?;
+    static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
     let file_name = format!(
-        "crash-{:015}-{}.crash.json",
-        report.timestamp_unix_ms, report.pid
+        "crash-{:015}-{}-{:016x}.crash.json",
+        report.timestamp_unix_ms,
+        report.pid,
+        NEXT_REPORT.fetch_add(1, Ordering::Relaxed),
     );
     let path = dir.join(file_name);
-    std::fs::write(&path, report.to_json())
+    let mut file = file_options
+        .open(&path)
         .map_err(|err| format!("クラッシュレポート書き込み失敗: {err}"))?;
+    if let Err(err) = file.write_all(report.to_json().as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("クラッシュレポート書き込み失敗: {err}"));
+    }
 
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut files: Vec<PathBuf> = entries
             .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file()))
             .map(|e| e.path())
             .filter(|p| {
                 p.file_name()
@@ -1225,202 +1385,15 @@ pub fn write_crash_report(dir: &Path, report: &CrashReport) -> Result<PathBuf, S
     Ok(path)
 }
 
-/// Minimal flat JSON object reader for bridge payloads (zero external crates).
-/// Supports top-level string, boolean, u32, and string-array fields with
-/// standard JSON escape sequences (`\"`, `\\`, `\n`, `\r`, `\t`, `\uXXXX`).
-pub fn json_get_string(json: &str, key: &str) -> Option<String> {
-    let val = find_top_level_field(json, key)?;
-    let (s, _) = parse_json_str(val)?;
-    Some(s)
-}
-
-pub fn json_get_bool(json: &str, key: &str) -> Option<bool> {
-    let val = find_top_level_field(json, key)?.trim_start();
-    if val.starts_with("true") {
-        Some(true)
-    } else if val.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-pub fn json_get_u32(json: &str, key: &str) -> Option<u32> {
-    let val = find_top_level_field(json, key)?.trim_start();
-    let end = val.find(|c: char| !c.is_ascii_digit()).unwrap_or(val.len());
-    if end == 0 {
-        None
-    } else {
-        val[..end].parse::<u32>().ok()
-    }
-}
-
-pub fn json_get_strict_u32(json: &str, key: &str) -> Option<u32> {
-    let value = find_top_level_field(json, key)?;
-    let end = value.bytes().take_while(u8::is_ascii_digit).count();
-    let (digits, rest) = value.split_at(end);
-    if (digits.len() > 1 && digits.starts_with('0'))
-        || !rest
-            .trim_start_matches([' ', '\t', '\n', '\r'])
-            .starts_with([',', '}'])
-    {
-        return None;
-    }
-    digits.parse().ok()
-}
-
-pub fn json_get_string_array(json: &str, key: &str) -> Option<Vec<String>> {
-    let mut rest = find_top_level_field(json, key)?.trim_start();
-    rest = rest.strip_prefix('[')?;
-    let mut out = Vec::new();
-    loop {
-        rest = rest.trim_start();
-        if rest.starts_with(']') {
-            return Some(out);
-        }
-        let (item, after) = parse_json_str(rest)?;
-        out.push(item);
-        rest = after.trim_start();
-        if let Some(next) = rest.strip_prefix(',') {
-            rest = next;
-        } else if rest.starts_with(']') {
-            return Some(out);
-        } else {
-            return None;
-        }
-    }
-}
-
-fn find_top_level_field<'a>(json: &'a str, target_key: &str) -> Option<&'a str> {
-    let mut rest = json.trim_start().strip_prefix('{')?;
-    loop {
-        rest = rest.trim_start();
-        if rest.is_empty() || rest.starts_with('}') {
-            return None;
-        }
-        let (key, after_key) = parse_json_str(rest)?;
-        let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
-        if key == target_key {
-            return Some(after_colon);
-        }
-        let after_val = skip_json_value(after_colon)?.trim_start();
-        if let Some(next) = after_val.strip_prefix(',') {
-            rest = next;
-        } else {
-            return None;
-        }
-    }
-}
-
-fn parse_json_str(input: &str) -> Option<(String, &str)> {
-    let rest = input.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.char_indices();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => return Some((out, &rest[idx + 1..])),
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'b' => out.push('\u{08}'),
-                    'f' => out.push('\u{0C}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => {
-                        let code = read_hex4(&mut chars)?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            let (_, b1) = chars.next()?;
-                            let (_, b2) = chars.next()?;
-                            if b1 != '\\' || b2 != 'u' {
-                                return None;
-                            }
-                            let low = read_hex4(&mut chars)?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return None;
-                            }
-                            let cp = 0x10000
-                                + ((u32::from(code) - 0xD800) << 10)
-                                + (u32::from(low) - 0xDC00);
-                            out.push(char::from_u32(cp)?);
-                        } else {
-                            out.push(char::from_u32(u32::from(code))?);
-                        }
-                    }
-                    _ => return None,
-                }
-            }
-            ch => out.push(ch),
-        }
-    }
-    None
-}
-
-fn read_hex4(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
-    let mut val = 0u16;
-    for _ in 0..4 {
-        let (_, ch) = chars.next()?;
-        let digit = ch.to_digit(16)? as u16;
-        val = (val << 4) | digit;
-    }
-    Some(val)
-}
-
-fn skip_json_value(input: &str) -> Option<&str> {
-    let s = input.trim_start();
-    let first = s.chars().next()?;
-    match first {
-        '"' => parse_json_str(s).map(|(_, after)| after),
-        '{' | '[' => {
-            let mut depth = 0usize;
-            let mut in_str = false;
-            let mut escaped = false;
-            for (idx, ch) in s.char_indices() {
-                if in_str {
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        in_str = false;
-                    }
-                    continue;
-                }
-                match ch {
-                    '"' => in_str = true,
-                    '{' | '[' => depth += 1,
-                    '}' | ']' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            return Some(&s[idx + 1..]);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
-        }
-        _ => {
-            let end = s
-                .find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
-                .unwrap_or(s.len());
-            if end == 0 { None } else { Some(&s[end..]) }
-        }
-    }
-}
-
 #[cfg(target_os = "windows")]
 mod win32 {
     use std::ffi::c_void;
     use std::ptr;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
-        DN_COPYDATA_MAGIC, MAX_CLIPBOARD_BYTES, MAX_COPYDATA_BYTES, base64_encode, build_cf_html,
-        dib_to_rgba, encode_rgba_as_stored_png, instance_window_name, parse_cf_html,
+        DN_COPYDATA_MAGIC, MAX_CLIPBOARD_BYTES, MAX_COPYDATA_BYTES, build_cf_html, dib_to_rgba,
+        encode_rgba_as_stored_png, instance_mutex_name, instance_window_name, parse_cf_html,
         validate_custom_uri_scheme, validate_registry_app_name,
     };
 
@@ -1458,10 +1431,14 @@ mod win32 {
     const REG_OPTION_NON_VOLATILE: u32 = 0;
     const REG_SZ: u32 = 1;
     const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_BINARY: u32 = 0x0000_0008;
     const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
     const ERROR_SUCCESS: u32 = 0;
     const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const AUTOSTART_RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const AUTOSTART_APPROVAL_KEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x0000_0001;
 
@@ -1848,10 +1825,7 @@ mod win32 {
         }
         let (width, height, rgba) = dib_to_rgba(&dib)?;
         let png = encode_rgba_as_stored_png(width, height, &rgba)?;
-        let b64 = base64_encode(&png);
-        Ok(format!(
-            "{{\"width\":{width},\"height\":{height},\"pngBase64\":\"{b64}\",\"dataUrl\":\"data:image/png;base64,{b64}\"}}"
-        ))
+        Ok(super::clipboard_png_json(width, height, &png))
     }
 
     pub fn clipboard_write_image_dib(hwnd: Hwnd, dib: &[u8]) -> Result<(), String> {
@@ -1888,6 +1862,21 @@ mod win32 {
             // deselected before this guard drops, and is deleted once here.
             unsafe {
                 DeleteObject(self.0);
+            }
+        }
+    }
+
+    struct SelectGuard {
+        dc: Hdc,
+        previous: isize,
+    }
+
+    impl Drop for SelectGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the previous object so GdiObjectGuard may delete
+            // the bitmap while it is not selected into the DC even on early error returns.
+            unsafe {
+                SelectObject(self.dc, self.previous);
             }
         }
     }
@@ -1938,6 +1927,10 @@ mod win32 {
         if previous == 0 {
             return Err("ビットマップの選択に失敗しました".to_owned());
         }
+        let _select_guard = SelectGuard {
+            dc: mem_dc,
+            previous,
+        };
         // SAFETY: Both DCs are live and the rectangle is the full display.
         // CAPTUREBLT includes layered windows in the composed desktop image.
         let blitted = unsafe {
@@ -1987,11 +1980,6 @@ mod win32 {
                 DIB_RGB_COLORS,
             )
         };
-        // SAFETY: Restore the previous object so the bitmap guard may delete
-        // the bitmap while it is not selected into the DC.
-        unsafe {
-            SelectObject(mem_dc, previous);
-        }
         if lines == 0 {
             return Err("GetDIBits に失敗しました".to_owned());
         }
@@ -2000,27 +1988,94 @@ mod win32 {
 
     pub fn autostart_is_enabled(app_name: &str) -> Result<bool, String> {
         let clean = validate_registry_app_name(app_name)?;
-        let subkey = wide_nul("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let run_key = wide_nul(AUTOSTART_RUN_KEY);
+        let approval_key = wide_nul(AUTOSTART_APPROVAL_KEY);
         let val_name = wide_nul(&clean);
-        let mut size: u32 = 0;
-        // SAFETY: Querying value size with NULL buffer.
+        let mut command = vec![0u16; 32_768];
+        let mut size = (command.len() * size_of::<u16>()) as u32;
+        // SAFETY: Sized mutable buffer for a UTF-16 registry string.
         let status = unsafe {
             RegGetValueW(
                 HKEY_CURRENT_USER,
-                subkey.as_ptr(),
+                run_key.as_ptr(),
                 val_name.as_ptr(),
                 RRF_RT_REG_SZ,
                 ptr::null_mut(),
-                ptr::null_mut(),
+                command.as_mut_ptr().cast(),
                 &raw mut size,
             )
         };
-        if status == ERROR_SUCCESS {
-            Ok(size > 2)
-        } else if status == ERROR_FILE_NOT_FOUND {
-            Ok(false)
+        match status {
+            ERROR_FILE_NOT_FOUND => return Ok(false),
+            ERROR_SUCCESS => {}
+            _ => {
+                return Err(format!(
+                    "自動起動コマンドの確認に失敗しました (code={status})"
+                ));
+            }
+        }
+        let end = command
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(command.len());
+        if String::from_utf16_lossy(&command[..end]).trim().is_empty() {
+            return Ok(false);
+        }
+        let mut approval = [0u8; 32];
+        let mut size = approval.len() as u32;
+        // SAFETY: Sized mutable buffer for StartupApproved's binary status record.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                approval_key.as_ptr(),
+                val_name.as_ptr(),
+                RRF_RT_REG_BINARY,
+                ptr::null_mut(),
+                approval.as_mut_ptr().cast(),
+                &raw mut size,
+            )
+        };
+        match status {
+            ERROR_FILE_NOT_FOUND => Ok(true),
+            ERROR_SUCCESS => Ok(!matches!(approval[0], 0x03 | 0x07)),
+            _ => Err(format!(
+                "自動起動の許可状態の確認に失敗しました (code={status})"
+            )),
+        }
+    }
+
+    fn clear_autostart_approval(val_name: &[u16]) -> Result<(), String> {
+        let approval_key = wide_nul(AUTOSTART_APPROVAL_KEY);
+        let mut hkey = 0;
+        // SAFETY: Opening the user's StartupApproved Run subkey to clear one override.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                approval_key.as_ptr(),
+                0,
+                KEY_WRITE,
+                &raw mut hkey,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "自動起動の許可キーを開けませんでした (code={status})"
+            ));
+        }
+        let status = unsafe {
+            let status = RegDeleteValueW(hkey, val_name.as_ptr());
+            RegCloseKey(hkey);
+            status
+        };
+        if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+            Ok(())
         } else {
-            Err(format!("自動起動状態の確認に失敗しました (code={status})"))
+            Err(format!(
+                "自動起動の許可状態を更新できませんでした (code={status})"
+            ))
         }
     }
 
@@ -2030,7 +2085,7 @@ mod win32 {
         command_line: &str,
     ) -> Result<(), String> {
         let clean = validate_registry_app_name(app_name)?;
-        let subkey = wide_nul("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let subkey = wide_nul(AUTOSTART_RUN_KEY);
         let val_name = wide_nul(&clean);
         let mut hkey: Hkey = 0;
         // SAFETY: Opening or creating HKCU Run key for write (fresh profiles may lack `Run`).
@@ -2098,7 +2153,11 @@ mod win32 {
         unsafe {
             RegCloseKey(hkey);
         }
-        res
+        res?;
+        if enabled {
+            clear_autostart_approval(&val_name)?;
+        }
+        Ok(())
     }
 
     pub fn register_uri_scheme(scheme: &str, command_line: &str) -> Result<(), String> {
@@ -2225,34 +2284,42 @@ mod win32 {
     }
 
     pub fn forward_to_running_instance(instance_tag: &str, json_payload: &str) -> bool {
-        if json_payload.len() > MAX_COPYDATA_BYTES {
+        if json_payload.is_empty() || json_payload.len() > MAX_COPYDATA_BYTES {
             return false;
         }
         let win_name = wide_nul(&instance_window_name(instance_tag));
-        // SAFETY: Searching top-level windows for the primary instance's OS event window.
-        let target_hwnd = unsafe { FindWindowExW(0, 0, win_name.as_ptr(), win_name.as_ptr()) };
-        if target_hwnd == 0 {
-            return false;
-        }
         let cds = CopyDataStruct {
             dw_data: DN_COPYDATA_MAGIC,
             cb_data: json_payload.len() as u32,
             lp_data: json_payload.as_ptr().cast(),
         };
-        let mut result: usize = 0;
-        // SAFETY: `cds` and `json_payload` remain alive for the synchronous `SendMessageTimeoutW` call.
-        let sent = unsafe {
-            SendMessageTimeoutW(
-                target_hwnd,
-                WM_COPYDATA,
-                0,
-                (&raw const cds) as isize,
-                SMTO_BLOCK | SMTO_ABORTIFHUNG,
-                2000,
-                &raw mut result,
-            )
-        };
-        sent != 0 && result != 0
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            // The mutex can be acquired before the primary finishes creating the tray window.
+            let target_hwnd = unsafe { FindWindowExW(0, 0, win_name.as_ptr(), win_name.as_ptr()) };
+            if target_hwnd != 0 {
+                let mut result = 0;
+                // SAFETY: Both buffers remain alive for this synchronous Win32 call.
+                let sent = unsafe {
+                    SendMessageTimeoutW(
+                        target_hwnd,
+                        WM_COPYDATA,
+                        0,
+                        (&raw const cds) as isize,
+                        SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                        2000,
+                        &raw mut result,
+                    )
+                };
+                if sent == 0 || result != 0 {
+                    return sent != 0;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
     }
 
     pub fn apply_dwm_rounded_corners(hwnd: Hwnd) {
@@ -2432,7 +2499,7 @@ mod win32 {
 
     impl SingleInstanceLock {
         pub fn acquire(name: &str) -> Result<Option<Self>, String> {
-            let wide = wide_nul(name);
+            let wide = wide_nul(&instance_mutex_name(name));
             let handle = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
             if handle == 0 {
                 return Err("単一インスタンス Mutex の作成に失敗しました".to_owned());
@@ -2621,6 +2688,14 @@ pub fn clipboard_write_html(hwnd: isize, fragment: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn clipboard_png_json(width: u32, height: u32, png: &[u8]) -> String {
+    let b64 = base64_encode(png);
+    format!(
+        "{{\"width\":{width},\"height\":{height},\"pngBase64\":\"{b64}\",\"dataUrl\":\"data:image/png;base64,{b64}\"}}"
+    )
+}
+
 pub fn clipboard_read_image_json(hwnd: isize) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
@@ -2629,16 +2704,15 @@ pub fn clipboard_read_image_json(hwnd: isize) -> Result<String, String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let _ = hwnd;
-        let png = crate::unix_platform::clipboard_read_image_png()?;
+        let Some(png) = crate::unix_platform::clipboard_read_image_png()? else {
+            return Ok("null".to_owned());
+        };
         if png.len() > MAX_CLIPBOARD_BYTES {
             return Err("Clipboard image exceeds the size limit".to_owned());
         }
         let (width, height) = crate::unix_platform::parse_png_dimensions(&png)
             .ok_or_else(|| "Clipboard PNG header is invalid".to_owned())?;
-        let b64 = base64_encode(&png);
-        Ok(format!(
-            "{{\"width\":{width},\"height\":{height},\"dataUrl\":\"data:image/png;base64,{b64}\"}}"
-        ))
+        Ok(clipboard_png_json(width, height, &png))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
@@ -2847,6 +2921,9 @@ pub fn forward_to_running_instance(instance_tag: &str, json_payload: &str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::{
+        json_get_bool, json_get_strict_u32, json_get_string, json_get_string_array, json_get_u32,
+    };
 
     #[test]
     fn base64_roundtrip_and_limits() {
@@ -3019,6 +3096,41 @@ mod tests {
     }
 
     #[test]
+    fn clearing_document_file_grants_invalidates_only_that_registry() {
+        let path = PathBuf::from("selected.txt");
+        let mut view = FileAccessRegistry::new();
+        let mut other_view = FileAccessRegistry::new();
+        let old = view.register(path.clone());
+        let other = other_view.register(path.clone());
+        assert!(other_view.resolve_path(&old).is_err());
+        view.clear();
+        assert!(view.resolve_path(&old).is_err());
+        let current = view.register(path.clone());
+        assert_ne!(current, old);
+        assert_eq!(other_view.resolve_path(&other), Ok(path));
+    }
+
+    #[test]
+    fn capability_reads_stop_at_the_bridge_size_limit() {
+        let path = std::env::temp_dir().join(format!("dn-cap-size-test-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut grants = FileAccessRegistry::new();
+        let token = grants.register(path.clone());
+        for len in [MAX_CAPABILITY_FILE_BYTES - 1, MAX_CAPABILITY_FILE_BYTES] {
+            file.set_len(len as u64).unwrap();
+            assert_eq!(grants.read_bytes(&token).unwrap().len(), len);
+        }
+        file.set_len(MAX_CAPABILITY_FILE_BYTES as u64 + 1).unwrap();
+        assert!(grants.read_bytes(&token).is_err());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn capability_file_tokens_have_unique_random_components() {
         let mut reg = FileAccessRegistry::new();
         let first = reg.register(PathBuf::from("/tmp/a.txt"));
@@ -3159,8 +3271,20 @@ mod tests {
         assert!(validate_custom_uri_scheme("ms-settings").is_err());
 
         assert_eq!(
-            instance_window_name("Local\\Draconium.Workspace"),
-            "Draconium.TrayWindow.LocalDraconiumWorkspace"
+            instance_mutex_name("Local\\Draconium.Workspace"),
+            "Local\\Draconium.Workspace"
+        );
+        assert_eq!(
+            instance_window_name("Draconium.Workspace"),
+            instance_window_name("Local\\Draconium.Workspace")
+        );
+        assert_ne!(
+            instance_mutex_name("project\\one"),
+            instance_mutex_name("project/one")
+        );
+        assert_ne!(
+            instance_window_name("project\\one"),
+            instance_window_name("project/one")
         );
 
         let report = CrashReport::new(
@@ -3177,8 +3301,56 @@ mod tests {
 
         let crash_dir = std::env::temp_dir().join(format!("dn-crash-test-{}", std::process::id()));
         let written = write_crash_report(&crash_dir, &report).unwrap();
+        let second = write_crash_report(&crash_dir, &report).unwrap();
         assert!(written.is_file());
+        assert_ne!(written, second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&crash_dir, &written, &second] {
+                let permissions = path.metadata().unwrap().permissions();
+                assert_eq!(permissions.mode() & 0o077, 0);
+            }
+        }
+        let _ = std::fs::remove_file(&second);
         let _ = std::fs::remove_file(&written);
         let _ = std::fs::remove_dir(&crash_dir);
+    }
+
+    #[test]
+    fn stored_png_streaming_matches_multiblock_crc_and_adler() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+
+        let w = 300u32;
+        let h = 100u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for i in 0..(w * h) {
+            rgba.extend_from_slice(&[
+                (i & 0xff) as u8,
+                ((i >> 3) & 0xff) as u8,
+                ((i >> 6) & 0xff) as u8,
+                0xff,
+            ]);
+        }
+        let png = encode_rgba_as_stored_png(w, h, &rgba).unwrap();
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+        let idat_len = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+        assert_eq!(&png[37..41], b"IDAT");
+        let idat_end = 41 + idat_len;
+        let stored_crc = u32::from_be_bytes(png[idat_end..idat_end + 4].try_into().unwrap());
+        assert_eq!(stored_crc, crc32(&png[37..idat_end]));
+        assert_eq!(
+            &png[idat_end + 4..],
+            &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]
+        );
+
+        let mut expected_raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
+        for y in 0..h as usize {
+            expected_raw.push(0);
+            expected_raw.extend_from_slice(&rgba[y * w as usize * 4..(y + 1) * w as usize * 4]);
+        }
+        let expected_idat = zlib_compress_stored(&expected_raw);
+        assert_eq!(&png[41..idat_end], expected_idat.as_slice());
     }
 }

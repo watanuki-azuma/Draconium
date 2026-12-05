@@ -3,7 +3,7 @@ name = "draconium-host"
 version = "0.1.1"
 edition = "2024"
 license = "MPL-2.0"
-description = "Lightweight, self-contained Rust desktop WebView host powered by Servo 0.8.0"
+description = "Lightweight, self-contained Rust desktop WebView host powered by Servo 0.9.0"
 publish = false
 
 [features]
@@ -11,7 +11,8 @@ default = []
 media-gstreamer = ["servo/media-gstreamer"]
 
 [dependencies]
-servo = { version = "=0.8.0", default-features = false, features = ["bundled", "clipboard", "devtools", "js_jit"] }
+# Keep the release-branch revision in sync with the vendored paint crate until 0.9.0 is on crates.io.
+servo = { version = "=0.9.0", git = "https://github.com/servo/servo", rev = "d3c09dcb1e33f1106af961a2bb2e9db953b1edf8", default-features = false, features = ["bundled", "clipboard", "devtools", "harfrust", "js_jit"] }
 euclid = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 url = "2.5"

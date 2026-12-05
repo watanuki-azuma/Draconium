@@ -15,7 +15,10 @@ Draconium aims to be a **lightweight, self-contained Rust desktop WebView host**
 ### Engine & Input
 - Migrated to **Servo 0.8.0** (`Stylo 0.23.0`, `WebRender 0.70.1`, `skrifa 0.49.0`, `taffy 0.15.1`), removing upstreamed patches (`servo-paint-api` `#48636`, `servo-script` `#48690`).
 - Maintained a single minimal patch in [`probes/servo/vendor/servo-paint`](../probes/servo/vendor/servo-paint/README.draconium.md) for 120 ms smooth line-delta wheel interpolation (`2^-10 px` quantization) and `< 1.0 px` subpixel scroll-remainder normalization.
+- Updated to [a pinned Servo 0.9.0 release-branch commit](https://github.com/servo/servo/commit/d3c09dcb1e33f1106af961a2bb2e9db953b1edf8), using Stylo 0.25 and enabling HarfRust shaping explicitly. The updated paint patch retains the upstream refresh scheduling and iframe control positioning changes. Wheel events pass the current keyboard modifiers so Servo can handle Shift-wheel horizontal scrolling. Folio uses the native Popover API, and directory inputs use the existing permission-gated folder picker.
 - Aligned Windows IME commit handling (`CompositionState::Update` -> `CompositionState::End`) with Servo 0.8.0 `servoshell`.
+
+When Servo 0.9.0 reaches crates.io, compare the packaged `servo-paint` source with the pinned revision before moving the manifests and the lockfile to the registry release.
 
 ### Reusable Library Crate (`draconium-host`) & Security Boundaries
 - Extracted the host runtime into a standalone library crate ([`crates/draconium-host`](../crates/draconium-host/Cargo.toml)) exporting `HostConfig`, `WindowConfig`, `HostHandler`, `Capabilities`, `EmbeddedAsset`, `SavedWindowState`, `resolve_app_url_from`, and `run`, plus a minimal standalone example ([`examples/hello.rs`](../crates/draconium-host/examples/hello.rs)) and API reference ([docs/host-api.md](host-api.md)).

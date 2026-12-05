@@ -6,11 +6,11 @@
   </picture>
 </p>
 
-**A lightweight, self-contained Rust desktop WebView host powered by Servo 0.8.0 — no Chromium or OS WebView runtime required.**
+**A lightweight, self-contained Rust desktop WebView host powered by Servo 0.9.0 — no Chromium or OS WebView runtime required.**
 
 [日本語 README](README.ja.md) · [Releases](https://github.com/watanuki-azuma/Draconium/releases) · [Host API](docs/host-api.md) · [Cross-Platform](docs/cross-platform.md) · [Native Media](docs/media-gstreamer.md) · [Electron Feature Mapping](docs/electron-mapping.md) · [Benchmarks](measurements/README.md) · [Roadmap](docs/roadmap.md)
 
-Draconium embeds [Servo 0.8.0](https://servo.org/) (Stylo, WebRender, SpiderMonkey) inside a single native Rust process so you can build desktop applications with standard HTML, CSS, and JavaScript without bundling Chromium or depending on platform WebView runtimes.
+Draconium embeds [Servo 0.9.0](https://servo.org/) (Stylo, WebRender, SpiderMonkey) inside a single native Rust process so you can build desktop applications with standard HTML, CSS, and JavaScript without bundling Chromium or depending on platform WebView runtimes.
 
 A separate Windows WebView2 crate (`probes/webview2`, using `wry`) is kept alongside the Servo host purely as a reproducible benchmark baseline — Draconium never falls back to Chromium.
 
@@ -18,10 +18,10 @@ A separate Windows WebView2 crate (`probes/webview2`, using `wry`) is kept along
 
 ## Features
 
-- **Independent Web Engine**: Ships Servo 0.8.0 (Stylo 0.23, WebRender 0.70, SpiderMonkey) in a single portable executable (`~112 MiB` self-contained), with GPU CSS `backdrop-filter` enabled via `HostConfig::with_backdrop_filter`.
+- **Independent Web Engine**: Ships Servo 0.9.0 (Stylo 0.25, WebRender 0.70, SpiderMonkey) in a single portable executable, with GPU CSS `backdrop-filter` enabled via `HostConfig::with_backdrop_filter`.
 - **Reusable Rust Host Library Crate**: Standalone [`crates/draconium-host`](crates/draconium-host/Cargo.toml) crate exporting a builder-based API (`HostConfig`, `WindowConfig`, `HostHandler`, `Capabilities`, `EmbeddedAsset`, `run`) — see [docs/host-api.md](docs/host-api.md) and [`examples/hello.rs`](crates/draconium-host/examples/hello.rs).
-- **Optional Native Media**: Servo 0.8.0's `media-gstreamer` Cargo feature enables GStreamer-backed audio/video; the default `DummyBackend` build includes no GStreamer runtime DLLs. See [docs/media-gstreamer.md](docs/media-gstreamer.md).
-- **Cross-Platform CI**: Every push and pull request runs `scripts/verify-ci.py` on Ubuntu, macOS, and Windows (formatting, metadata, JS syntax, Markdown links, standalone pure-Rust tests, and OS integration harness with `-D warnings`); full Servo compilation of `host.rs`/`input.rs` runs via manual `servo-build.yml` workflows and local Windows verification (`scripts/verify-windows.ps1 -Build`). Live macOS/Linux GUI rendering still awaits desktop runs.
+- **Optional Native Media**: Servo 0.9.0's `media-gstreamer` Cargo feature enables GStreamer-backed audio/video; the default `DummyBackend` build includes no GStreamer runtime DLLs. See [docs/media-gstreamer.md](docs/media-gstreamer.md).
+- **Cross-Platform CI**: Pushes to `main` and pull requests run `scripts/verify-ci.py` on Ubuntu, macOS, and Windows (formatting, metadata, JS syntax including the preload, Markdown links, standalone Rust tests, and a platform harness with `-D warnings`). Changes to the host or Servo probe also run a Windows Cargo check that covers `host.rs`, `input.rs`, and the patched `servo-paint` crate. The manually dispatched Servo Build workflow can build releases on all three platforms and runs the host library tests on Windows. Live macOS/Linux GUI rendering still awaits desktop runs.
 - **Layered Security Boundaries**:
   - Custom `dn://app/` protocol with path-traversal protection, caller-supplied `EmbeddedAsset` (`include_bytes!`) fallback, and strict `Content-Security-Policy` headers on HTML, SVG, and XML (`--csp-wasm` optional).
   - Origin-bound declarative [`Capabilities`](crates/draconium-host/src/policy.rs) ACLs with automatic privilege attenuation for child windows (`openChild` / `window.open`).
@@ -42,7 +42,7 @@ A single `draconium` binary includes two public reference apps plus the comparis
 | --- | --- | --- |
 | `--workspace` *(default)* | **Folio** | Standalone local-first Markdown workspace with custom frameless rounded chrome, live split preview, atomic `.md` persistence, drag-and-drop file import, native HTML/PDF/PNG export, OS theme sync, and an on-demand 60-frame Render Lab. |
 | `--starter` | **Starter** | Minimal developer template demonstrating `HostHandler`, sync `Draconium.invoke`, non-blocking `Draconium.invokeAsync`, and OS theme synchronization. |
-| `--probe` | **Comparison Probe** | Shared benchmark page (`ui/index.html`) used to measure Draconium (Servo 0.8.0) against WebView2 (`probes/webview2`). |
+| `--probe` | **Comparison Probe** | Shared benchmark page (`ui/index.html`) for comparing Draconium against WebView2 (`probes/webview2`). |
 
 Common CLI flags:
 `--dn-assets` · `--workspace-dir <path>` · `--tray` · `--transparent` · `--opacity <0.1..1.0>` · `--hotkey <Accel>` · `--single-instance` · `--devtools` · `--dev-url http://127.0.0.1:<port>` · `--csp-wasm` · `--screenshot <out.png>`
@@ -98,7 +98,7 @@ window.Draconium.clipboard.writeHtml("<h1>Hello from Draconium</h1>");
 
 ## Benchmarks (Windows x64)
 
-Measured on Windows 10 x64 (Core i7-4790, GTX 1070 Ti, 3 runs × 30 s idle after 10 s warmup on the shared `ui/index.html` comparison page). See [measurements/README.md](measurements/README.md) for full methodology and raw CSV/JSON data.
+The Servo 0.8.0 baseline was measured on Windows 10 x64 (Core i7-4790, GTX 1070 Ti, 3 runs × 30 s idle after 10 s warmup on the shared `ui/index.html` comparison page). See [measurements/README.md](measurements/README.md) for full methodology and raw CSV/JSON data.
 
 | Runtime | Processes | Working Set (Median) | Private Bytes (Median) | Idle CPU (1-Core %) | Binary / Runtime |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -126,8 +126,8 @@ $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 $env:CC = 'clang-cl'
 $env:CXX = 'clang-cl'
 
-# Build the Servo 0.8.0 host in release mode
-cargo +stable-x86_64-pc-windows-msvc build --release --frozen --manifest-path probes/servo/Cargo.toml
+# Build the Servo 0.9.0 host in release mode
+cargo +stable-x86_64-pc-windows-msvc build --release --locked --manifest-path probes/servo/Cargo.toml
 
 # Launch Folio (default workspace app)
 .\probes\servo\target\release\draconium.exe --workspace --dn-assets
@@ -158,10 +158,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -App wor
 
 ```text
 assets/                     Draconium SVG icon and dark/light logo lockups
-crates/draconium-host/      Standalone reusable Servo 0.8.0 desktop host library crate
+crates/draconium-host/      Standalone reusable Servo 0.9.0 desktop host library crate
   src/lib.rs                Public library API (HostConfig, WindowConfig, HostHandler, Capabilities, run)
   src/host.rs               Event loop, Servo runtime, child windows, capture & self-test harness
-  src/bridge.rs             Preload script, session-token IPC, Popover & drag shims
+  src/bridge.rs             Preload script, session-token IPC, desktop integration shims
   src/policy.rs             Declarative Capabilities ACL and child-window attenuation
   src/protocol.rs           Asset paths, caller-supplied EmbeddedAsset lookup, strict CSP
   src/dn_protocol.rs        Servo handler for dn://app/
@@ -171,7 +171,7 @@ probes/servo/               Showcase binary (draconium) consuming draconium-host
   src/main.rs               CLI wiring and embedded UI assets for Folio, Starter, and Probe
   src/workspace.rs          Folio local Markdown workspace backend
   src/starter.rs            Minimal developer starter backend
-  vendor/servo-paint/       Minimal Servo 0.8.0 wheel-scroll smoothing & subpixel fix
+  vendor/servo-paint/       Minimal Servo 0.9.0 wheel-scroll smoothing & subpixel fix
 probes/webview2/            WebView2 comparison binary (draconium-webview2, wry 0.57.1)
 ui/                         Shared Servo vs WebView2 comparison page (--probe)
 scripts/                    Windows verification (verify-windows.ps1), CI checks (verify-ci.py), packaging (package.ps1), sampling (measure.ps1)
@@ -181,7 +181,7 @@ measurements/               Reproducible benchmark CSV/JSON results
 
 ### Upstream Servo Patch
 
-`probes/servo/Cargo.toml` patches only a single crate (`servo-paint 0.8.0`) in [`probes/servo/vendor/servo-paint`](probes/servo/vendor/servo-paint/README.draconium.md) to provide 120 ms smooth line-delta wheel interpolation (`2^-10 px` quantization) and `< 1.0 px` subpixel scroll-remainder normalization.
+`probes/servo/Cargo.toml` patches only a single crate (`servo-paint 0.9.0`) in [`probes/servo/vendor/servo-paint`](probes/servo/vendor/servo-paint/README.draconium.md) to provide 120 ms smooth line-delta wheel interpolation (`2^-10 px` quantization) and `< 1.0 px` subpixel scroll-remainder normalization.
 
 ---
 
