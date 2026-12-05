@@ -1,0 +1,38 @@
+name: Windows native transfer verification
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/transfer-verification/**'
+      - 'crates/draconium-host/src/transfer.rs'
+      - '.github/workflows/transfer-verification.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Measure and verify large-file transfer
+        shell: pwsh
+        run: |
+          & ./scripts/transfer-verification/verify-transfer.ps1 -DraconiumRoot $env:GITHUB_WORKSPACE -ScratchDirectory $env:RUNNER_TEMP -Trials 3 |
+            Export-Csv -LiteralPath (Join-Path $env:RUNNER_TEMP 'transfer-results.csv') -NoTypeInformation
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-transfer-results
+          path: ${{ runner.temp }}/transfer-results.csv
+          if-no-files-found: error
+          retention-days: 7
