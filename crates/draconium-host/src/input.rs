@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-// Input translation between winit 0.30 and Servo 0.8.0 (text editing,
+// Input translation between winit 0.30 and Servo (text editing,
 // navigation, function keys, physical scan codes, and Japanese IME).
 // Derived from Servo 0.8.0's desktop/keyutils.rs.
 use servo::{Code, Cursor, Key, KeyState, KeyboardEvent, Location, Modifiers, NamedKey};
@@ -530,6 +530,15 @@ fn physical_code(physical_key: PhysicalKey) -> Code {
     }
 }
 
+pub(crate) fn keyboard_modifiers(modifiers: ModifiersState) -> Modifiers {
+    let mut flags = Modifiers::empty();
+    flags.set(Modifiers::SHIFT, modifiers.shift_key());
+    flags.set(Modifiers::CONTROL, modifiers.control_key());
+    flags.set(Modifiers::ALT, modifiers.alt_key());
+    flags.set(Modifiers::META, modifiers.super_key());
+    flags
+}
+
 pub fn keyboard_event(
     event: &KeyEvent,
     modifiers: ModifiersState,
@@ -541,11 +550,6 @@ pub fn keyboard_event(
         WinitKey::Named(named) => Key::Named(named_key(named)),
         _ => Key::Named(NamedKey::Unidentified),
     };
-    let mut flags = Modifiers::empty();
-    flags.set(Modifiers::SHIFT, modifiers.shift_key());
-    flags.set(Modifiers::CONTROL, modifiers.control_key());
-    flags.set(Modifiers::ALT, modifiers.alt_key());
-    flags.set(Modifiers::META, modifiers.super_key());
     KeyboardEvent::new_without_event(
         match event.state {
             ElementState::Pressed => KeyState::Down,
@@ -559,7 +563,7 @@ pub fn keyboard_event(
             KeyLocation::Right => Location::Right,
             KeyLocation::Numpad => Location::Numpad,
         },
-        flags,
+        keyboard_modifiers(modifiers),
         event.repeat,
         composing,
     )

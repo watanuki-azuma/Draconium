@@ -22,7 +22,7 @@ const HELLO_HTML: &[u8] = br#"<!doctype html>
 <body>
   <main class="card">
     <h1>Hello from draconium-host</h1>
-    <p>Embedded Servo 0.8.0 desktop shell with zero Chromium or OS WebView dependencies.</p>
+    <p>Embedded Servo 0.9.0 desktop shell with zero Chromium or OS WebView dependencies.</p>
     <div class="row">
       <input id="msg" type="text" value="Hello Rust!">
       <button id="send" type="button">Invoke Rust</button>

@@ -1,6 +1,6 @@
 # Optional Native Media (`media-gstreamer`)
 
-Draconium follows Servo 0.8.0's media backend selection. The default build uses `DummyBackend`; opting into the `media-gstreamer` Cargo feature selects `GStreamerBackend` for native `<audio>` and `<video>` media. The default Windows executable remains about 112 MiB and self-contained, with zero GStreamer runtime DLLs. The feature adds a graph of 39 optional crates recorded in `probes/servo/Cargo.lock`; they are not compiled by default, so default `--frozen` builds are unchanged.
+Draconium follows Servo 0.9.0's media backend selection. The default build uses `DummyBackend`; opting into the `media-gstreamer` Cargo feature selects `GStreamerBackend` for native `<audio>` and `<video>` media. The default Windows build needs zero GStreamer runtime DLLs. Cargo records the optional media dependencies in `probes/servo/Cargo.lock`.
 
 ## Enable the feature
 
@@ -40,12 +40,12 @@ The value indicates that the feature was compiled in. It does not guarantee that
 
 ## Build and runtime prerequisites
 
-Use GStreamer **1.20 or later**. Servo 0.8.0's `servo-media-gstreamer` backend uses the `gstreamer-play` bindings and the `GstPlay` API introduced in GStreamer 1.20.
+Use GStreamer **1.20 or later**. Servo 0.9.0's `servo-media-gstreamer` backend uses the `gstreamer-play` bindings and the `GstPlay` API introduced in GStreamer 1.20.
 
 ### Windows x64
 
 - Build with the GStreamer 1.20+ MSVC runtime and development installers, and make `pkg-config` available to Cargo. Set `GSTREAMER_1_0_ROOT_MSVC_X86_64` to the SDK root and prepend its `lib\pkgconfig` directory to `PKG_CONFIG_PATH`.
-- At runtime, place the GStreamer core runtime DLLs and Servo 0.8.0's 36 required plugin DLLs next to `draconium.exe`. The plugin filenames are `gst*.dll`.
+- At runtime, place the GStreamer core runtime DLLs and Servo 0.9.0's 36 required plugin DLLs next to `draconium.exe`. The plugin filenames are `gst*.dll`.
 - Package the files from an SDK install with:
 
   ```powershell
@@ -57,7 +57,7 @@ Use GStreamer **1.20 or later**. Servo 0.8.0's `servo-media-gstreamer` backend u
 ### macOS
 
 - Install GStreamer for building and runtime with `brew install gstreamer`; ensure its pkg-config files are visible when building.
-- Servo 0.8.0 looks for the 38 required plugin `.dylib` files under `<exe_dir>/lib/`. GStreamerBackend also needs the GStreamer runtime libraries discoverable on the machine.
+- Servo 0.9.0 looks for the 38 required plugin `.dylib` files under `<exe_dir>/lib/`. GStreamerBackend also needs the GStreamer runtime libraries discoverable on the machine.
 
 ### Linux
 
@@ -69,17 +69,17 @@ Use GStreamer **1.20 or later**. Servo 0.8.0's `servo-media-gstreamer` backend u
     gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
   ```
 
-- Servo 0.8.0 initializes the Linux GStreamer backend through GStreamer's normal system plugin discovery. Install the runtime plugins system-wide; no app-local plugin list is loaded on Linux.
+- Servo 0.9.0 initializes the Linux GStreamer backend through GStreamer's normal system plugin discovery. Install the runtime plugins system-wide; no app-local plugin list is loaded on Linux.
 
-## Servo 0.8.0 plugin set and loading behavior
+## Servo 0.9.0 plugin set and loading behavior
 
-Servo 0.8.0's `components/servo/gstreamer_plugin_lists/common.rs.in` lists 35 common plugins:
+Servo 0.9.0's `components/servo/gstreamer_plugin_lists/common.rs.in` lists 35 common plugins:
 
 `gstcoreelements`, `gstnice`, `gstapp`, `gstaudioconvert`, `gstaudioresample`, `gstgio`, `gstogg`, `gstopengl`, `gstopus`, `gstplayback`, `gsttheora`, `gsttypefindfunctions`, `gstvideoconvertscale`, `gstvolume`, `gstvorbis`, `gstaudiofx`, `gstaudioparsers`, `gstautodetect`, `gstdeinterlace`, `gstid3demux`, `gstinterleave`, `gstisomp4`, `gstmatroska`, `gstrtp`, `gstrtpmanager`, `gstvideofilter`, `gstvpx`, `gstwavparse`, `gstaudiobuffersplit`, `gstdtls`, `gstid3tag`, `gstproxy`, `gstvideoparsersbad`, `gstwebrtc`, and `gstlibav`.
 
 Servo adds `gstwasapi` on Windows, for 36 plugins total, and `gstosxaudio`, `gstosxvideo`, and `gstapplemedia` on macOS, for 38 total. Windows uses `<exe_dir>/gst*.dll`; macOS uses `<exe_dir>/lib/libgst*.dylib`.
 
-On Windows and macOS, Servo 0.8.0 calls `GStreamerBackend::init_with_plugins` with the executable-relative plugin directory and platform list. If that initialization fails, Servo logs a warning and calls `GStreamerBackend::init()` as a fallback, letting GStreamer use its normal system/runtime plugin discovery. Linux directly initializes `GStreamerBackend` and uses normal system plugin discovery.
+On Windows and macOS, Servo 0.9.0 calls `GStreamerBackend::init_with_plugins` with the executable-relative plugin directory and platform list. If that initialization fails, Servo logs a warning and calls `GStreamerBackend::init()` as a fallback, letting GStreamer use its normal system/runtime plugin discovery. Linux directly initializes `GStreamerBackend` and uses normal system plugin discovery.
 
 ## Distribution trade-offs and scope
 

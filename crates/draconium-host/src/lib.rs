@@ -4,7 +4,7 @@
 
 //! # `draconium-host`
 //!
-//! Lightweight, self-contained Rust desktop WebView host powered by **Servo 0.8.0**
+//! Lightweight, self-contained Rust desktop WebView host powered by **Servo 0.9.0**
 //! (Stylo, WebRender, SpiderMonkey) — no Chromium or OS WebView runtime required.
 //!
 //! ## Quick Start
