@@ -19,3 +19,6 @@ path = "../../crates/draconium-host/examples/hello.rs"
 
 [patch."https://github.com/servo/servo"]
 servo-paint = { path = "vendor/servo-paint" }
+
+[profile.release]
+strip = "symbols"

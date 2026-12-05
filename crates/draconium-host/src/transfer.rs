@@ -73,8 +73,8 @@ pub(crate) fn open_source(path: &Path) -> io::Result<TransferSource> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL.
-        options.custom_flags(0x00200000 | 0x00100000);
+        // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_SEQUENTIAL_SCAN.
+        options.custom_flags(0x00200000 | 0x00100000 | 0x08000000);
     }
     #[cfg(all(
         target_os = "linux",
@@ -142,7 +142,7 @@ pub(crate) fn copy_new_file(
 
     let (stage, mut output) = stage_in(parent)?;
     let mut source_file = source.file.take(source.size + 1);
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     let mut bytes = 0;
     loop {
         check_document()?;

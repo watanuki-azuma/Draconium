@@ -7,6 +7,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
+use std::sync::OnceLock;
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
@@ -21,6 +22,26 @@ const TTM_TRACKACTIVATE: u32 = WM_USER + 17;
 const TTM_TRACKPOSITION: u32 = WM_USER + 18;
 const TTM_SETMAXTIPWIDTH: u32 = WM_USER + 24;
 const ICC_WIN95_CLASSES: u32 = 0x00FF;
+const TOOLTIPS_CLASS: &[u16] = &[
+    b't' as u16,
+    b'o' as u16,
+    b'o' as u16,
+    b'l' as u16,
+    b't' as u16,
+    b'i' as u16,
+    b'p' as u16,
+    b's' as u16,
+    b'_' as u16,
+    b'c' as u16,
+    b'l' as u16,
+    b'a' as u16,
+    b's' as u16,
+    b's' as u16,
+    b'3' as u16,
+    b'2' as u16,
+    0,
+];
+static COMMON_CONTROLS_READY: OnceLock<bool> = OnceLock::new();
 
 #[repr(C)]
 struct InitCommonControls {
@@ -103,10 +124,6 @@ impl NativeTooltip {
         let scale = scale.clamp(0.5, 8.0);
         let mut cursor = Point::default();
         let mut bounds = Rect::default();
-        let classes = InitCommonControls {
-            size: size_of::<InitCommonControls>() as u32,
-            classes: ICC_WIN95_CLASSES,
-        };
         // SAFETY: called on the owner/window UI thread; all Win32 output and
         // TOOLINFOW pointers refer to valid objects for the whole synchronous call.
         unsafe {
@@ -124,17 +141,25 @@ impl NativeTooltip {
                 || client.y < bounds.top
                 || client.x >= bounds.right
                 || client.y >= bounds.bottom
-                || InitCommonControlsEx(&classes) == 0
             {
+                return None;
+            }
+            let controls_ok = *COMMON_CONTROLS_READY.get_or_init(|| {
+                let classes = InitCommonControls {
+                    size: size_of::<InitCommonControls>() as u32,
+                    classes: ICC_WIN95_CLASSES,
+                };
+                InitCommonControlsEx(&classes) != 0
+            });
+            if !controls_ok {
                 return None;
             }
 
             let position =
                 crate::embedder_ui::tooltip_tracking_position(cursor.x, cursor.y, scale)?;
-            let class: Vec<u16> = "tooltips_class32".encode_utf16().chain([0]).collect();
             let hwnd = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                class.as_ptr(),
+                TOOLTIPS_CLASS.as_ptr(),
                 ptr::null(),
                 WS_POPUP | TTS_NOPREFIX,
                 0,

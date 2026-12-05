@@ -183,91 +183,89 @@ pub fn validate_devtools_addr(raw: &str) -> Result<String, String> {
 /// RFC 4648 standard base64 encoder (dependency-free).
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let triple = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 6) & 0x3f) as usize]);
+        out.push(TABLE[(triple & 0x3f) as usize]);
     }
-    out
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let b0 = u32::from(rem[0]);
+        let b1 = if rem.len() > 1 { u32::from(rem[1]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize]);
+        out.push(if rem.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize]
+        } else {
+            b'='
+        });
+        out.push(b'=');
+    }
+    String::from_utf8(out).expect("base64 output is valid ASCII")
 }
 
 /// RFC 4648 standard base64 decoder with a strict decoded-size cap.
 pub fn base64_decode(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut vals = Vec::<u8>::new();
+    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3).min(max_bytes));
+    let mut group = [0u8; 4];
+    let mut group_len = 0usize;
     let mut pad_count = 0usize;
     let mut saw_pad = false;
+
     for byte in input.bytes() {
         if byte.is_ascii_whitespace() {
             continue;
         }
-        if byte == b'=' {
+        let v = if byte == b'=' {
             saw_pad = true;
             pad_count += 1;
-            vals.push(0);
-            continue;
-        }
-        if saw_pad {
-            return Err("base64 パディングの後に文字があります".to_owned());
-        }
-        let v = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err("base64 に不正な文字が含まれています".to_owned()),
+            if pad_count > 2 {
+                return Err("base64 の長さが不正です".to_owned());
+            }
+            0
+        } else {
+            if saw_pad {
+                return Err("base64 パディングの後に文字があります".to_owned());
+            }
+            match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err("base64 に不正な文字が含まれています".to_owned()),
+            }
         };
-        vals.push(v);
-        if (vals.len() / 4) * 3 > max_bytes + 3 {
-            return Err("データサイズが上限を超えています".to_owned());
+        group[group_len] = v;
+        group_len += 1;
+        if group_len == 4 {
+            let emit = 3 - pad_count;
+            if out.len().saturating_add(emit) > max_bytes {
+                return Err("データサイズが上限を超えています".to_owned());
+            }
+            let n = (u32::from(group[0]) << 18)
+                | (u32::from(group[1]) << 12)
+                | (u32::from(group[2]) << 6)
+                | u32::from(group[3]);
+            if emit >= 1 {
+                out.push(((n >> 16) & 0xff) as u8);
+            }
+            if emit >= 2 {
+                out.push(((n >> 8) & 0xff) as u8);
+            }
+            if emit == 3 {
+                out.push((n & 0xff) as u8);
+            }
+            group_len = 0;
         }
     }
-    if vals.len() % 4 != 0 || pad_count > 2 {
+    if group_len != 0 {
         return Err("base64 の長さが不正です".to_owned());
-    }
-    if vals.is_empty() {
-        return Ok(Vec::new());
-    }
-    let decoded_len = (vals.len() / 4) * 3 - pad_count;
-    if decoded_len > max_bytes {
-        return Err("データサイズが上限を超えています".to_owned());
-    }
-    let mut out = Vec::with_capacity(decoded_len);
-    for (idx, chunk) in vals.chunks_exact(4).enumerate() {
-        let is_last = idx + 1 == vals.len() / 4;
-        let n = (u32::from(chunk[0]) << 18)
-            | (u32::from(chunk[1]) << 12)
-            | (u32::from(chunk[2]) << 6)
-            | u32::from(chunk[3]);
-        out.push(((n >> 16) & 0xff) as u8);
-        if !is_last || pad_count < 2 {
-            out.push(((n >> 8) & 0xff) as u8);
-        }
-        if !is_last || pad_count == 0 {
-            out.push((n & 0xff) as u8);
-        }
     }
     Ok(out)
 }
@@ -718,28 +716,53 @@ pub fn decode_bmp_to_dib(bmp: &[u8]) -> Result<Vec<u8>, String> {
     Ok(dib.to_vec())
 }
 
+const MOD_ADLER: u32 = 65_521;
+
+fn adler32_update(a: &mut u32, b: &mut u32, data: &[u8]) {
+    // 5,552 bytes is the largest chunk guaranteed not to overflow u32 before modulo.
+    for chunk in data.chunks(5_552) {
+        let mut s1 = *a;
+        let mut s2 = *b;
+        for &byte in chunk {
+            s1 += u32::from(byte);
+            s2 += s1;
+        }
+        *a = s1 % MOD_ADLER;
+        *b = s2 % MOD_ADLER;
+    }
+}
+
 fn adler32(data: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65_521;
     let mut a = 1u32;
     let mut b = 0u32;
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
-    }
+    adler32_update(&mut a, &mut b, data);
     (b << 16) | a
 }
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 1) != 0 {
+                0xedb8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -751,9 +774,10 @@ fn zlib_compress_stored(raw: &[u8]) -> Vec<u8> {
     if raw.is_empty() {
         out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
     } else {
-        let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let bfinal = u8::from(idx + 1 == chunks.len());
+        for idx in 0..num_blocks {
+            let start = idx * 65_535;
+            let chunk = &raw[start..(start + 65_535).min(raw.len())];
+            let bfinal = u8::from(idx + 1 == num_blocks);
             let len = chunk.len() as u16;
             let nlen = !len;
             out.push(bfinal);
@@ -788,21 +812,67 @@ pub fn encode_rgba_as_stored_png(width: u32, height: u32, rgba: &[u8]) -> Result
         return Err("PNG RGBA バッファサイズが不整合です".to_owned());
     }
     let row_bytes = (width as usize) * 4;
-    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for y in 0..height as usize {
-        raw_scanlines.push(0x00); // Filter type 0 (None)
-        raw_scanlines.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
-    }
-    let idat = zlib_compress_stored(&raw_scanlines);
+    let raw_len = (row_bytes + 1) * (height as usize);
+    let num_blocks = raw_len.div_ceil(65_535).max(1);
+    let idat_len = 2 + num_blocks * 5 + raw_len + 4;
 
-    let mut png = Vec::with_capacity(64 + idat.len());
+    let mut png = Vec::with_capacity(8 + 25 + 12 + idat_len + 12);
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, non-interlaced
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8..13].copy_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, non-interlaced
     write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &idat);
+
+    png.extend_from_slice(&(idat_len as u32).to_be_bytes());
+    let crc_start = png.len();
+    png.extend_from_slice(b"IDAT");
+    png.extend_from_slice(&[0x78, 0x01]);
+
+    let mut remaining_total = raw_len;
+    let mut block_remaining = 0usize;
+    let mut adler_a = 1u32;
+    let mut adler_b = 0u32;
+
+    let begin_block = |out: &mut Vec<u8>, total_left: usize| -> usize {
+        let chunk_len = total_left.min(65_535);
+        let bfinal = u8::from(chunk_len == total_left);
+        let len = chunk_len as u16;
+        let nlen = !len;
+        out.push(bfinal);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        chunk_len
+    };
+
+    for y in 0..height as usize {
+        if block_remaining == 0 {
+            block_remaining = begin_block(&mut png, remaining_total);
+        }
+        png.push(0x00); // Filter type 0 (None)
+        adler32_update(&mut adler_a, &mut adler_b, &[0x00]);
+        block_remaining -= 1;
+        remaining_total -= 1;
+
+        let mut row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        while !row.is_empty() {
+            if block_remaining == 0 {
+                block_remaining = begin_block(&mut png, remaining_total);
+            }
+            let take = row.len().min(block_remaining);
+            let slice = &row[..take];
+            png.extend_from_slice(slice);
+            adler32_update(&mut adler_a, &mut adler_b, slice);
+            block_remaining -= take;
+            remaining_total -= take;
+            row = &row[take..];
+        }
+    }
+
+    let adler = (adler_b << 16) | adler_a;
+    png.extend_from_slice(&adler.to_be_bytes());
+    let crc = crc32(&png[crc_start..]);
+    png.extend_from_slice(&crc.to_be_bytes());
     write_png_chunk(&mut png, b"IEND", &[]);
     Ok(png)
 }
@@ -2878,5 +2948,42 @@ mod tests {
         let _ = std::fs::remove_file(&second);
         let _ = std::fs::remove_file(&written);
         let _ = std::fs::remove_dir(&crash_dir);
+    }
+
+    #[test]
+    fn stored_png_streaming_matches_multiblock_crc_and_adler() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+
+        let w = 300u32;
+        let h = 100u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for i in 0..(w * h) {
+            rgba.extend_from_slice(&[
+                (i & 0xff) as u8,
+                ((i >> 3) & 0xff) as u8,
+                ((i >> 6) & 0xff) as u8,
+                0xff,
+            ]);
+        }
+        let png = encode_rgba_as_stored_png(w, h, &rgba).unwrap();
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+        let idat_len = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+        assert_eq!(&png[37..41], b"IDAT");
+        let idat_end = 41 + idat_len;
+        let stored_crc = u32::from_be_bytes(png[idat_end..idat_end + 4].try_into().unwrap());
+        assert_eq!(stored_crc, crc32(&png[37..idat_end]));
+        assert_eq!(
+            &png[idat_end + 4..],
+            &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]
+        );
+
+        let mut expected_raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
+        for y in 0..h as usize {
+            expected_raw.push(0);
+            expected_raw.extend_from_slice(&rgba[y * w as usize * 4..(y + 1) * w as usize * 4]);
+        }
+        let expected_idat = zlib_compress_stored(&expected_raw);
+        assert_eq!(&png[41..idat_end], expected_idat.as_slice());
     }
 }
