@@ -37,6 +37,10 @@ jobs:
         if: hashFiles('tests/compat-editor-ui.test.mjs') != ''
         run: node --test tests/compat-editor-ui.test.mjs
 
+      - name: Test Electron IPC port
+        if: hashFiles('tests/electron-ipc-pattern-2.test.mjs') != ''
+        run: node --test tests/electron-ipc-pattern-2.test.mjs
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
