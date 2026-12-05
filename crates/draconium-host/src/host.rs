@@ -860,6 +860,7 @@ struct State {
     _tray: Option<Rc<TrayHandle>>,
     background_polling: bool,
     next_bg_poll: Instant,
+    needs_spin: bool,
     mouse_position: DevicePoint,
     modifiers: ModifiersState,
     composing: bool,
@@ -3779,6 +3780,7 @@ impl ApplicationHandler<HostEvent> for App {
             _tray: tray,
             background_polling,
             next_bg_poll: Instant::now() + BACKGROUND_POLL_INTERVAL,
+            needs_spin: false,
             mouse_position: DevicePoint::zero(),
             modifiers: ModifiersState::empty(),
             composing: false,
@@ -3932,6 +3934,12 @@ impl ApplicationHandler<HostEvent> for App {
         if let (Some(job), Some(state)) = (&mut self.screenshot_job, &mut self.state) {
             job.advance(state);
         }
+        if let Some(state) = &mut self.state
+            && state.needs_spin
+        {
+            state.needs_spin = false;
+            state.servo.spin_event_loop();
+        }
         if let Some(state) = &mut self.state {
             let mut dispatched = state.delegate.flush_page_events(&state.webview);
             dispatched |= state.file_drop.flush(&state.delegate, &state.webview);
@@ -3946,111 +3954,120 @@ impl ApplicationHandler<HostEvent> for App {
         // Interactive PNG or PDF capture queued by `Draconium.window.{capturePng,exportPdf}` or `window.print()`.
         // Session & storage management operations (`SiteDataManager` / `NetworkManager`).
         if let Some(state) = &self.state {
-            let mut targets: Vec<(Rc<Delegate>, WebView)> =
-                Vec::with_capacity(1 + state.child_windows.len());
-            targets.push((state.delegate.clone(), state.webview.clone()));
-            for child in &state.child_windows {
-                targets.push((child.delegate.clone(), child.webview.clone()));
-            }
-            let mut ran_capture = false;
-            for (delegate, webview) in &targets {
-                if delegate.capture_in_progress.get() {
-                    continue;
+            let has_capture_or_session = !state.delegate.pending_captures.borrow().is_empty()
+                || !state.delegate.pending_session_ops.borrow().is_empty()
+                || state.child_windows.iter().any(|c| {
+                    !c.delegate.pending_captures.borrow().is_empty()
+                        || !c.delegate.pending_session_ops.borrow().is_empty()
+                });
+            if has_capture_or_session {
+                let mut targets: Vec<(Rc<Delegate>, WebView)> =
+                    Vec::with_capacity(1 + state.child_windows.len());
+                targets.push((state.delegate.clone(), state.webview.clone()));
+                for child in &state.child_windows {
+                    targets.push((child.delegate.clone(), child.webview.clone()));
                 }
-                let pending = delegate.pending_captures.borrow_mut().pop_front();
-                if let Some(pending) = pending {
-                    ran_capture |= start_capture(delegate, webview, pending);
+                let mut ran_capture = false;
+                for (delegate, webview) in &targets {
+                    if delegate.capture_in_progress.get() {
+                        continue;
+                    }
+                    let pending = delegate.pending_captures.borrow_mut().pop_front();
+                    if let Some(pending) = pending {
+                        ran_capture |= start_capture(delegate, webview, pending);
+                    }
                 }
-            }
-            if ran_capture {
-                state.servo.spin_event_loop();
-            }
+                if ran_capture {
+                    state.servo.spin_event_loop();
+                }
 
-            let mut ran_session_op = false;
-            for (delegate, _) in &targets {
-                let target_window = delegate.window.id();
-                while let Some(op) = delegate.pending_session_ops.borrow_mut().pop_front() {
-                    ran_session_op = true;
-                    match op {
-                        PendingSessionOp::ListSiteData { call_id } => {
-                            let entries = state
-                                .servo
-                                .site_data_manager()
-                                .site_data(StorageType::all());
-                            let json = format_site_data_json(&entries);
-                            *delegate.cached_site_data_json.borrow_mut() = json.clone();
-                            if let Some(cid) = call_id {
-                                send_async_reply(
-                                    &delegate.waker,
-                                    target_window,
-                                    cid,
-                                    true,
-                                    json,
-                                    true,
-                                );
+                let mut ran_session_op = false;
+                for (delegate, _) in &targets {
+                    let target_window = delegate.window.id();
+                    while let Some(op) = delegate.pending_session_ops.borrow_mut().pop_front() {
+                        ran_session_op = true;
+                        match op {
+                            PendingSessionOp::ListSiteData { call_id } => {
+                                let entries = state
+                                    .servo
+                                    .site_data_manager()
+                                    .site_data(StorageType::all());
+                                let json = format_site_data_json(&entries);
+                                *delegate.cached_site_data_json.borrow_mut() = json.clone();
+                                if let Some(cid) = call_id {
+                                    send_async_reply(
+                                        &delegate.waker,
+                                        target_window,
+                                        cid,
+                                        true,
+                                        json,
+                                        true,
+                                    );
+                                }
                             }
-                        }
-                        PendingSessionOp::ClearSiteData { call_id } => {
-                            let entries = state
-                                .servo
-                                .site_data_manager()
-                                .site_data(StorageType::all());
-                            let names: Vec<String> = entries.iter().map(|e| e.name()).collect();
-                            let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                            state
-                                .servo
-                                .site_data_manager()
-                                .clear_site_data(&name_refs, StorageType::all());
-                            *delegate.cached_site_data_json.borrow_mut() = "[]".to_owned();
-                            if let Some(cid) = call_id {
-                                send_async_reply(
-                                    &delegate.waker,
-                                    target_window,
-                                    cid,
-                                    true,
-                                    "cleared".to_owned(),
-                                    false,
-                                );
+                            PendingSessionOp::ClearSiteData { call_id } => {
+                                let entries = state
+                                    .servo
+                                    .site_data_manager()
+                                    .site_data(StorageType::all());
+                                let names: Vec<String> = entries.iter().map(|e| e.name()).collect();
+                                let name_refs: Vec<&str> =
+                                    names.iter().map(String::as_str).collect();
+                                state
+                                    .servo
+                                    .site_data_manager()
+                                    .clear_site_data(&name_refs, StorageType::all());
+                                *delegate.cached_site_data_json.borrow_mut() = "[]".to_owned();
+                                if let Some(cid) = call_id {
+                                    send_async_reply(
+                                        &delegate.waker,
+                                        target_window,
+                                        cid,
+                                        true,
+                                        "cleared".to_owned(),
+                                        false,
+                                    );
+                                }
                             }
-                        }
-                        PendingSessionOp::ClearCookies {
-                            session_only,
-                            call_id,
-                        } => {
-                            if session_only {
-                                state.servo.site_data_manager().clear_session_cookies(None);
-                            } else {
-                                state.servo.site_data_manager().clear_cookies(None);
+                            PendingSessionOp::ClearCookies {
+                                session_only,
+                                call_id,
+                            } => {
+                                if session_only {
+                                    state.servo.site_data_manager().clear_session_cookies(None);
+                                } else {
+                                    state.servo.site_data_manager().clear_cookies(None);
+                                }
+                                if let Some(cid) = call_id {
+                                    send_async_reply(
+                                        &delegate.waker,
+                                        target_window,
+                                        cid,
+                                        true,
+                                        "cleared".to_owned(),
+                                        false,
+                                    );
+                                }
                             }
-                            if let Some(cid) = call_id {
-                                send_async_reply(
-                                    &delegate.waker,
-                                    target_window,
-                                    cid,
-                                    true,
-                                    "cleared".to_owned(),
-                                    false,
-                                );
-                            }
-                        }
-                        PendingSessionOp::ClearCache { call_id } => {
-                            state.servo.network_manager().clear_cache();
-                            if let Some(cid) = call_id {
-                                send_async_reply(
-                                    &delegate.waker,
-                                    target_window,
-                                    cid,
-                                    true,
-                                    "cleared".to_owned(),
-                                    false,
-                                );
+                            PendingSessionOp::ClearCache { call_id } => {
+                                state.servo.network_manager().clear_cache();
+                                if let Some(cid) = call_id {
+                                    send_async_reply(
+                                        &delegate.waker,
+                                        target_window,
+                                        cid,
+                                        true,
+                                        "cleared".to_owned(),
+                                        false,
+                                    );
+                                }
                             }
                         }
                     }
                 }
-            }
-            if ran_session_op {
-                state.servo.spin_event_loop();
+                if ran_session_op {
+                    state.servo.spin_event_loop();
+                }
             }
         }
         // Keep the set of WebViews fixed while an asynchronous quit is in flight.
@@ -4078,64 +4095,73 @@ impl ApplicationHandler<HostEvent> for App {
         }
         // Execute queued non-blocking async IPC tasks (`Draconium.invokeAsync` and `*Async`).
         if let Some(state) = &self.state {
-            let mut targets: Vec<(Rc<Delegate>, WebView)> =
-                Vec::with_capacity(1 + state.child_windows.len());
-            targets.push((state.delegate.clone(), state.webview.clone()));
-            for child in &state.child_windows {
-                targets.push((child.delegate.clone(), child.webview.clone()));
-            }
-            let mut ran_async = false;
-            for (delegate, webview) in &targets {
-                let tasks = std::mem::take(&mut *delegate.pending_async_tasks.borrow_mut());
-                delegate.pending_async_bytes.set(0);
-                let document = delegate.document.lease();
-                for task in tasks {
-                    if !document.is_current()
-                        || delegate.should_exit.get()
-                        || !delegate.is_active_page_origin(webview)
-                    {
-                        break;
-                    }
-                    ran_async = true;
-                    match task {
-                        PendingAsyncTask::App {
-                            call_id,
-                            command,
-                            payload,
-                        } => {
-                            let res = delegate
-                                .handler
-                                .borrow_mut()
-                                .handle_request(&command, &payload);
-                            let (ok, out) = match res {
-                                Ok(s) => (true, s),
-                                Err(e) => (false, e),
-                            };
-                            deliver_async_reply(delegate, webview, call_id, ok, &out, false);
+            let has_async = !state.delegate.pending_async_tasks.borrow().is_empty()
+                || state
+                    .child_windows
+                    .iter()
+                    .any(|c| !c.delegate.pending_async_tasks.borrow().is_empty());
+            if has_async {
+                let mut targets: Vec<(Rc<Delegate>, WebView)> =
+                    Vec::with_capacity(1 + state.child_windows.len());
+                targets.push((state.delegate.clone(), state.webview.clone()));
+                for child in &state.child_windows {
+                    targets.push((child.delegate.clone(), child.webview.clone()));
+                }
+                let mut ran_async = false;
+                for (delegate, webview) in &targets {
+                    let tasks = std::mem::take(&mut *delegate.pending_async_tasks.borrow_mut());
+                    delegate.pending_async_bytes.set(0);
+                    let document = delegate.document.lease();
+                    for task in tasks {
+                        if !document.is_current()
+                            || delegate.should_exit.get()
+                            || !delegate.is_active_page_origin(webview)
+                        {
+                            break;
                         }
-                        PendingAsyncTask::Window {
-                            call_id,
-                            command,
-                            payload,
-                            parse_json,
-                        } => {
-                            let res = delegate.handle_window_command(
+                        ran_async = true;
+                        match task {
+                            PendingAsyncTask::App {
+                                call_id,
                                 command,
-                                &payload,
-                                Some(call_id),
-                                webview,
-                            );
-                            let (ok, out) = match res {
-                                Ok(s) => (true, s),
-                                Err(e) => (false, e),
-                            };
-                            deliver_async_reply(delegate, webview, call_id, ok, &out, parse_json);
+                                payload,
+                            } => {
+                                let res = delegate
+                                    .handler
+                                    .borrow_mut()
+                                    .handle_request(&command, &payload);
+                                let (ok, out) = match res {
+                                    Ok(s) => (true, s),
+                                    Err(e) => (false, e),
+                                };
+                                deliver_async_reply(delegate, webview, call_id, ok, &out, false);
+                            }
+                            PendingAsyncTask::Window {
+                                call_id,
+                                command,
+                                payload,
+                                parse_json,
+                            } => {
+                                let res = delegate.handle_window_command(
+                                    command,
+                                    &payload,
+                                    Some(call_id),
+                                    webview,
+                                );
+                                let (ok, out) = match res {
+                                    Ok(s) => (true, s),
+                                    Err(e) => (false, e),
+                                };
+                                deliver_async_reply(
+                                    delegate, webview, call_id, ok, &out, parse_json,
+                                );
+                            }
                         }
                     }
                 }
-            }
-            if ran_async {
-                state.servo.spin_event_loop();
+                if ran_async {
+                    state.servo.spin_event_loop();
+                }
             }
         }
         if let Some(state) = &self.state
@@ -4311,6 +4337,7 @@ impl ApplicationHandler<HostEvent> for App {
                 if clears_tooltip(&event) {
                     state.child_windows[idx].delegate.dismiss_native_tooltip();
                 }
+                let mut spin_now = true;
                 match event {
                     WindowEvent::CloseRequested => {
                         let child = &state.child_windows[idx];
@@ -4327,6 +4354,7 @@ impl ApplicationHandler<HostEvent> for App {
                         child
                             .delegate
                             .paint_frame(&child.webview, &child.rendering_context);
+                        spin_now = false;
                     }
                     WindowEvent::Resized(size) => {
                         let child = &state.child_windows[idx];
@@ -4341,6 +4369,7 @@ impl ApplicationHandler<HostEvent> for App {
                         child
                             .delegate
                             .paint_frame(&child.webview, &child.rendering_context);
+                        spin_now = false;
                     }
                     WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                         let child = &state.child_windows[idx];
@@ -4367,6 +4396,8 @@ impl ApplicationHandler<HostEvent> for App {
                         child.webview.notify_input_event(InputEvent::MouseMove(
                             MouseMoveEvent::new(child.mouse_position.into()),
                         ));
+                        state.needs_spin = true;
+                        spin_now = false;
                     }
                     WindowEvent::CursorLeft { .. } => {
                         let child = &state.child_windows[idx];
@@ -4418,6 +4449,7 @@ impl ApplicationHandler<HostEvent> for App {
                     }
                     WindowEvent::ModifiersChanged(modifiers) => {
                         state.child_windows[idx].modifiers = modifiers.state();
+                        spin_now = false;
                     }
                     WindowEvent::KeyboardInput {
                         event,
@@ -4481,15 +4513,20 @@ impl ApplicationHandler<HostEvent> for App {
                         let child = &mut state.child_windows[idx];
                         child.file_drop.drop_file(&child.delegate, path);
                     }
-                    _ => {}
+                    _ => {
+                        spin_now = false;
+                    }
                 }
-                state.servo.spin_event_loop();
+                if spin_now {
+                    state.servo.spin_event_loop();
+                }
             }
             return;
         }
         if clears_tooltip(&event) {
             state.delegate.dismiss_native_tooltip();
         }
+        let mut spin_now = true;
         let webview = &state.webview;
         match event {
             WindowEvent::CloseRequested => {
@@ -4504,6 +4541,7 @@ impl ApplicationHandler<HostEvent> for App {
                 state
                     .delegate
                     .paint_frame(webview, &state.rendering_context);
+                spin_now = false;
             }
             WindowEvent::Resized(size) => {
                 if !state.delegate.resize_viewport(
@@ -4517,6 +4555,7 @@ impl ApplicationHandler<HostEvent> for App {
                 state
                     .delegate
                     .paint_frame(webview, &state.rendering_context);
+                spin_now = false;
             }
             WindowEvent::Moved(position) => {
                 // Position persistence (Milestone A): ignore OS minimize
@@ -4552,6 +4591,7 @@ impl ApplicationHandler<HostEvent> for App {
                     .delegate
                     .pending_move
                     .set(Some((logical, Instant::now())));
+                spin_now = false;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 webview.set_hidpi_scale_factor(Scale::new(scale_factor as f32));
@@ -4572,6 +4612,8 @@ impl ApplicationHandler<HostEvent> for App {
                 webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
                     state.mouse_position.into(),
                 )));
+                state.needs_spin = true;
+                spin_now = false;
             }
             WindowEvent::CursorLeft { .. } => {
                 webview.notify_input_event(InputEvent::MouseLeftViewport(
@@ -4613,7 +4655,10 @@ impl ApplicationHandler<HostEvent> for App {
                     input::keyboard_modifiers(state.modifiers),
                 )));
             }
-            WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
+            WindowEvent::ModifiersChanged(modifiers) => {
+                state.modifiers = modifiers.state();
+                spin_now = false;
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
@@ -4664,9 +4709,13 @@ impl ApplicationHandler<HostEvent> for App {
             WindowEvent::HoveredFile(_) => state.file_drop.hover(&state.delegate, webview),
             WindowEvent::HoveredFileCancelled => state.file_drop.cancel(&state.delegate, webview),
             WindowEvent::DroppedFile(path) => state.file_drop.drop_file(&state.delegate, path),
-            _ => {}
+            _ => {
+                spin_now = false;
+            }
         }
-        state.servo.spin_event_loop();
+        if spin_now {
+            state.servo.spin_event_loop();
+        }
     }
 }
 
