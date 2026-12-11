@@ -137,7 +137,6 @@ pub fn encode_tray_tip(text: &str) -> [u16; 128] {
 
 #[cfg(target_os = "windows")]
 mod win32 {
-    use std::ffi::c_void;
     use std::ptr;
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
@@ -148,12 +147,14 @@ mod win32 {
         os_event_window_name, power_event_from_wparam,
     };
 
-    type Hwnd = isize;
-    type Hinstance = isize;
-    type Hicon = isize;
-    type Hcursor = isize;
-    type Hbrush = isize;
-    type Hmenu = *mut c_void;
+    use crate::win32_ffi::{
+        AppendMenuW, CopyDataStruct, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetModuleHandleW,
+        GetWindowLongPtrW, Guid, Hwnd, KillTimer, LoadIconW, Msg, NotifyIconDataW, Point,
+        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterHotKey, SetForegroundWindow,
+        SetTimer, SetWindowLongPtrW, Shell_NotifyIconW, TrackPopupMenuEx, TranslateMessage,
+        UnregisterHotKey, WndClassExW,
+    };
 
     const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
@@ -203,132 +204,6 @@ mod win32 {
     const TPM_RIGHTBUTTON: u32 = 0x0000_0002;
     const TPM_NONOTIFY: u32 = 0x0000_0080;
     const TPM_RETURNCMD: u32 = 0x0000_0100;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CopyDataStruct {
-        dw_data: usize,
-        cb_data: u32,
-        lp_data: *const c_void,
-    }
-
-    #[repr(C)]
-    struct WndClassExW {
-        cb_size: u32,
-        style: u32,
-        lpfn_wnd_proc: Option<unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize>,
-        cb_cls_extra: i32,
-        cb_wnd_extra: i32,
-        h_instance: Hinstance,
-        h_icon: Hicon,
-        h_cursor: Hcursor,
-        hbr_background: Hbrush,
-        lpsz_menu_name: *const u16,
-        lpsz_class_name: *const u16,
-        h_icon_sm: Hicon,
-    }
-
-    #[repr(C)]
-    struct Msg {
-        hwnd: Hwnd,
-        message: u32,
-        w_param: usize,
-        l_param: isize,
-        time: u32,
-        pt: Point,
-    }
-
-    #[repr(C)]
-    #[cfg_attr(target_arch = "x86", repr(packed(1)))]
-    struct NotifyIconDataW {
-        cb_size: u32,
-        h_wnd: Hwnd,
-        u_id: u32,
-        u_flags: u32,
-        u_callback_message: u32,
-        h_icon: Hicon,
-        sz_tip: [u16; 128],
-        dw_state: u32,
-        dw_state_mask: u32,
-        sz_info: [u16; 256],
-        u_timeout_or_version: u32,
-        sz_info_title: [u16; 64],
-        dw_info_flags: u32,
-        guid_item: Guid,
-        h_balloon_icon: Hicon,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetModuleHandleW(module_name: *const u16) -> Hinstance;
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn RegisterClassExW(wc: *const WndClassExW) -> u16;
-        fn CreateWindowExW(
-            ex_style: u32,
-            class_name: *const u16,
-            window_name: *const u16,
-            style: u32,
-            x: i32,
-            y: i32,
-            width: i32,
-            height: i32,
-            parent: Hwnd,
-            menu: Hmenu,
-            instance: Hinstance,
-            param: *mut c_void,
-        ) -> Hwnd;
-        fn DestroyWindow(hwnd: Hwnd) -> i32;
-        fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-        fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
-        fn TranslateMessage(msg: *const Msg) -> i32;
-        fn DispatchMessageW(msg: *const Msg) -> isize;
-        fn PostQuitMessage(exit_code: i32);
-        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
-        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
-        fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
-        fn LoadIconW(instance: Hinstance, icon_name: *const u16) -> Hicon;
-        fn CreatePopupMenu() -> Hmenu;
-        fn AppendMenuW(hmenu: Hmenu, flags: u32, id_new_item: usize, new_item: *const u16) -> i32;
-        fn TrackPopupMenuEx(
-            hmenu: Hmenu,
-            flags: u32,
-            x: i32,
-            y: i32,
-            hwnd: Hwnd,
-            lptpm: *const c_void,
-        ) -> i32;
-        fn DestroyMenu(hmenu: Hmenu) -> i32;
-        fn GetCursorPos(pt: *mut Point) -> i32;
-        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
-        fn RegisterHotKey(hwnd: Hwnd, id: i32, modifiers: u32, vk: u32) -> i32;
-        fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> i32;
-        fn SetTimer(hwnd: Hwnd, id_event: usize, elapse: u32, timer_func: *const c_void) -> usize;
-        fn KillTimer(hwnd: Hwnd, id_event: usize) -> i32;
-    }
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn Shell_NotifyIconW(message: u32, data: *const NotifyIconDataW) -> i32;
-    }
 
     struct TrayContext {
         tooltip: String,
@@ -393,16 +268,16 @@ mod win32 {
             if menu.is_null() {
                 return;
             }
-            let toggle_w = wide_nul("表示 / 非表示");
+            let toggle_w = wide_nul("Show / Hide");
             AppendMenuW(menu, MF_STRING, CMD_TOGGLE as usize, toggle_w.as_ptr());
             if ctx.presentations {
-                let chips_w = wide_nul("チップス表示");
-                let flyout_w = wide_nul("詳細パネル");
+                let chips_w = wide_nul("Chips View");
+                let flyout_w = wide_nul("Detail Panel");
                 AppendMenuW(menu, MF_STRING, CMD_CHIPS as usize, chips_w.as_ptr());
                 AppendMenuW(menu, MF_STRING, CMD_FLYOUT as usize, flyout_w.as_ptr());
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-            let quit_w = wide_nul("終了");
+            let quit_w = wide_nul("Quit");
             AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, quit_w.as_ptr());
 
             let mut pt = Point { x: 0, y: 0 };
@@ -624,9 +499,7 @@ mod win32 {
                         ptr::null_mut(),
                     );
                     if hwnd == 0 {
-                        let _ = tx.send(Err(
-                            "隠し OS イベントウィンドウの作成に失敗しました".to_owned()
-                        ));
+                        let _ = tx.send(Err("Failed to create hidden OS event window".to_owned()));
                         return;
                     }
 
@@ -638,7 +511,7 @@ mod win32 {
                         nid.sz_tip = encode_tray_tip(&config.tooltip);
                         if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
                             eprintln!(
-                                "[tray] タスクトレイアイコンの登録をスキップしました (Shell_NotifyIconW(NIM_ADD) failed); OS イベント監視は継続します"
+                                "[tray] Skipped tray icon registration (Shell_NotifyIconW(NIM_ADD) failed); continuing OS event listener"
                             );
                         } else {
                             has_tray_icon = true;
@@ -651,7 +524,7 @@ mod win32 {
                             has_hotkey = true;
                         } else {
                             eprintln!(
-                                "[hotkey] グローバルホットキーの登録に失敗しました (mods=0x{mods:x}, vk=0x{vk:x})"
+                                "[hotkey] Failed to register global hotkey (mods=0x{mods:x}, vk=0x{vk:x})"
                             );
                         }
                     }
@@ -692,7 +565,7 @@ mod win32 {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(ctx_ptr));
                 })
-                .map_err(|err| format!("OS イベントスレッド起動失敗: {err}"))?;
+                .map_err(|err| format!("Failed to spawn OS event thread: {err}"))?;
 
             match rx.recv() {
                 Ok(Ok((hwnd, has_tray_icon))) => Ok(Self {
@@ -707,7 +580,7 @@ mod win32 {
                 }
                 Err(_) => {
                     let _ = thread.join();
-                    Err("OS イベント初期化スレッドが応答せず終了しました".to_owned())
+                    Err("OS event initialization thread exited without responding".to_owned())
                 }
             }
         }
@@ -880,7 +753,7 @@ impl TrayHandle {
         _config: TrayConfig,
         _on_action: impl Fn(TrayAction) + Send + 'static,
     ) -> Result<Self, String> {
-        Err("システムトレイ / OS イベント常駐はこの OS では未対応です".to_owned())
+        Err("System tray / OS event daemon is not supported on this OS".to_owned())
     }
 
     pub fn has_tray_icon(&self) -> bool {

@@ -338,6 +338,7 @@ pub fn parse_zenity_color_rgb(output: &str) -> Option<(u8, u8, u8)> {
     let trimmed = output.trim();
     if let Some(hex) = trimmed.strip_prefix('#')
         && hex.len() == 6
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -631,6 +632,7 @@ mod runtime {
             .take((max_bytes + 1) as u64)
             .read_to_end(&mut output);
         if read.is_err() || output.len() > max_bytes {
+            // Best-effort abort and reap when discarding oversized/failed stdout.
             let _ = child.kill();
             let _ = child.wait();
             read.map_err(|err| format!("Could not read {program} output: {err}"))?;
@@ -674,6 +676,7 @@ mod runtime {
         let write = stdin.write_all(input);
         drop(stdin);
         if write.is_err() {
+            // Best-effort terminate before `child.wait()` below returns the write error.
             let _ = child.kill();
         }
         let status = child
@@ -695,20 +698,20 @@ mod runtime {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|err| format!("{program} 起動失敗: {err}"))?;
+            .map_err(|err| format!("Could not start {program}: {err}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(input)
-                .map_err(|err| format!("{program} 書込失敗: {err}"))?;
+                .map_err(|err| format!("Could not write to {program}: {err}"))?;
         }
         let output = child
             .wait_with_output()
-            .map_err(|err| format!("{program} 終了待機失敗: {err}"))?;
+            .map_err(|err| format!("Could not wait for {program}: {err}"))?;
         if output.status.success() {
             Ok(())
         } else {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            Err(format!("{program} 失敗: {err}"))
+            Err(format!("{program} failed: {err}"))
         }
     }
 
@@ -722,12 +725,13 @@ mod runtime {
                     .filter(|home| !home.is_empty())
                     .map(|home| PathBuf::from(home).join(".local").join("share"))
             })
-            .ok_or_else(|| "XDG_DATA_HOME または HOME 環境変数が必要です".to_owned())?;
+            .ok_or_else(|| "XDG_DATA_HOME or HOME environment variable is required".to_owned())?;
         Ok(data_dir.join("applications"))
     }
 
     #[cfg(target_os = "linux")]
     fn update_xdg_desktop_database(applications_dir: &Path) {
+        // Best-effort cache refresh; `update-desktop-database` is optional on minimal desktops.
         let _ = Command::new("update-desktop-database")
             .arg(applications_dir)
             .stdin(Stdio::null())
@@ -746,11 +750,11 @@ mod runtime {
         let desktop = build_xdg_protocol_handler_desktop(app_name, scheme, exe, args)?;
         let applications_dir = xdg_applications_dir()?;
         std::fs::create_dir_all(&applications_dir)
-            .map_err(|err| format!("XDG applications ディレクトリを作成できません: {err}"))?;
+            .map_err(|err| format!("Failed to create XDG applications directory: {err}"))?;
         let filename = xdg_protocol_handler_filename(scheme);
         let desktop_path = applications_dir.join(&filename);
         std::fs::write(&desktop_path, desktop.as_bytes())
-            .map_err(|err| format!("XDG URI ハンドラーを書き込めません: {err}"))?;
+            .map_err(|err| format!("Failed to write XDG URI handler: {err}"))?;
 
         let mime_type = format!("x-scheme-handler/{scheme}");
         match Command::new("xdg-mime")
@@ -779,7 +783,7 @@ mod runtime {
         match std::fs::remove_file(&desktop_path) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("XDG URI ハンドラーを削除できません: {err}")),
+            Err(err) => return Err(format!("Failed to remove XDG URI handler: {err}")),
         }
         let mimeapps = xdg_config_dir()?.join("mimeapps.list");
         match fs::read_to_string(&mimeapps) {
@@ -924,6 +928,7 @@ mod runtime {
         if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .and_then(|()| listener.set_nonblocking(true))
         {
+            // Rollback socket node on setup failure before propagating `err`.
             let _ = fs::remove_file(path);
             return Err(err);
         }
@@ -972,7 +977,14 @@ mod runtime {
                     while !stop_bg.load(Ordering::Relaxed) {
                         match listener.accept() {
                             Ok((stream, _)) => {
-                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                if let Err(err) =
+                                    stream.set_read_timeout(Some(Duration::from_secs(2)))
+                                {
+                                    eprintln!(
+                                        "[ipc] Failed to set Unix socket read timeout: {err}"
+                                    );
+                                    continue;
+                                }
                                 let mut buf = Vec::new();
                                 let mut limited =
                                     stream.take((MAX_UNIX_IPC_PAYLOAD_BYTES + 1) as u64);
@@ -994,6 +1006,7 @@ mod runtime {
                     }
                 })
                 .map_err(|err| {
+                    // Best-effort cleanup of bound socket node when thread spawn fails.
                     let _ = fs::remove_file(&path);
                     format!("Could not start Unix IPC thread: {err}")
                 })?;
@@ -1009,6 +1022,7 @@ mod runtime {
     impl Drop for UnixInstanceServer {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
+            // Teardown: poke listener, join background thread, and unlink stale socket file.
             let _ = UnixStream::connect(&self.socket_path);
             if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
@@ -1047,7 +1061,10 @@ mod runtime {
         let Some(mut stream) = stream else {
             return false;
         };
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        if let Err(err) = stream.set_write_timeout(Some(Duration::from_secs(2))) {
+            eprintln!("[ipc] Failed to set Unix socket write timeout: {err}");
+            return false;
+        }
         stream.write_all(json_payload.as_bytes()).is_ok()
     }
 
@@ -1059,11 +1076,11 @@ mod runtime {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|err| format!("open 起動失敗: {err}"))?;
+            .map_err(|err| format!("Could not start open: {err}"))?;
         if status.success() {
             Ok(())
         } else {
-            Err(format!("外部 URL の起動に失敗しました (status={status})"))
+            Err(format!("Failed to launch external URL (status={status})"))
         }
     }
 
@@ -1075,18 +1092,20 @@ mod runtime {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|err| format!("xdg-open 起動失敗: {err}"))?;
+            .map_err(|err| format!("Could not start xdg-open: {err}"))?;
         if status.success() {
             Ok(())
         } else {
-            Err(format!("外部 URL の起動に失敗しました (status={status})"))
+            Err(format!("Failed to launch external URL (status={status})"))
         }
     }
 
     #[cfg(target_os = "macos")]
     pub fn show_alert(title: &str, message: &str) {
         let script = build_macos_alert_script(title, message);
-        let _ = run_command_stdout("osascript", &["-e", &script]);
+        if run_command_stdout("osascript", &["-e", &script]).is_none() {
+            eprintln!("[alert] {title}: {message}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1103,12 +1122,16 @@ mod runtime {
         {
             return;
         }
-        let _ = Command::new("kdialog")
+        match Command::new("kdialog")
             .args(["--title", title, "--msgbox", message])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+        {
+            Ok(status) if status.success() => {}
+            _ => eprintln!("[alert] {title}: {message}"),
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1398,7 +1421,7 @@ mod runtime {
             Command::new("pbpaste").env("LC_CTYPE", "UTF-8"),
             MAX_CLIPBOARD_BYTES,
         )?
-        .ok_or_else(|| "pbpaste 実行失敗".to_owned())?;
+        .ok_or_else(|| "pbpaste failed".to_owned())?;
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
@@ -1412,7 +1435,7 @@ mod runtime {
             ],
             true,
         )?
-        .ok_or_else(|| "wl-paste / xclip / xsel が利用できません".to_owned())?;
+        .ok_or_else(|| "wl-paste / xclip / xsel are not available".to_owned())?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -1424,20 +1447,20 @@ mod runtime {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|err| format!("pbcopy 起動失敗: {err}"))?;
+            .map_err(|err| format!("Could not start pbcopy: {err}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(text.as_bytes())
-                .map_err(|err| format!("pbcopy 書込失敗: {err}"))?;
+                .map_err(|err| format!("Could not write to pbcopy: {err}"))?;
         }
         let output = child
             .wait_with_output()
-            .map_err(|err| format!("pbcopy 終了待機失敗: {err}"))?;
+            .map_err(|err| format!("Could not wait for pbcopy: {err}"))?;
         if output.status.success() {
             Ok(())
         } else {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            Err(format!("pbcopy 失敗: {err}"))
+            Err(format!("pbcopy failed: {err}"))
         }
     }
 
@@ -1588,7 +1611,7 @@ mod runtime {
     fn launch_agent_path(label: &str) -> Result<PathBuf, String> {
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| "HOME 環境変数が未設定です".to_owned())?;
+            .ok_or_else(|| "HOME environment variable is not set".to_owned())?;
         Ok(PathBuf::from(home)
             .join("Library")
             .join("LaunchAgents")
@@ -1669,7 +1692,7 @@ mod runtime {
 
     #[cfg(target_os = "linux")]
     pub fn autostart_is_enabled(app_name: &str) -> Result<bool, String> {
-        let _ = escape_xdg_name(app_name)?;
+        escape_xdg_name(app_name)?;
         let path = autostart_desktop_path(&autostart_identifier(app_name))?;
         if let Some(contents) = read_autostart_desktop(&path)? {
             return Ok(xdg_autostart_enabled(&contents));
@@ -1681,7 +1704,7 @@ mod runtime {
     #[cfg(target_os = "macos")]
     pub fn autostart_is_enabled(app_name: &str) -> Result<bool, String> {
         if app_name.trim().is_empty() {
-            return Err("アプリ名が空です".to_owned());
+            return Err("App name is empty".to_owned());
         }
         let label = macos_launch_agent_label(app_name);
         let path = launch_agent_path(&label)?;
@@ -1716,7 +1739,7 @@ mod runtime {
         args: &[&str],
     ) -> Result<(), String> {
         if app_name.trim().is_empty() {
-            return Err("アプリ名が空です".to_owned());
+            return Err("App name is empty".to_owned());
         }
         let label = macos_launch_agent_label(app_name);
         let path = launch_agent_path(&label)?;
@@ -1729,7 +1752,7 @@ mod runtime {
             return Ok(());
         }
         if exe.as_os_str().is_empty() {
-            return Err("実行ファイルパスが空です".to_owned());
+            return Err("Executable path is empty".to_owned());
         }
         let mut program_args = Vec::with_capacity(1 + args.len());
         program_args.push(exe.to_string_lossy().into_owned());
@@ -1738,11 +1761,11 @@ mod runtime {
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|err| format!("LaunchAgents ディレクトリ作成失敗: {err}"))?;
+                .map_err(|err| format!("Failed to create LaunchAgents directory: {err}"))?;
         }
         let plist = build_launch_agent_plist(&label, &program_args);
         std::fs::write(&path, plist.as_bytes())
-            .map_err(|err| format!("LaunchAgent 書込失敗: {err}"))?;
+            .map_err(|err| format!("Failed to write LaunchAgent: {err}"))?;
         let uid = current_uid().map_err(|err| format!("Could not read user ID: {err}"))?;
         let domain = format!("gui/{uid}");
         if launch_agent_disabled(&domain, &label)
@@ -1773,15 +1796,15 @@ mod runtime {
             return Ok(());
         }
         if exe.as_os_str().is_empty() {
-            return Err("実行ファイルパスが空です".to_owned());
+            return Err("Executable path is empty".to_owned());
         }
         let entry = build_xdg_autostart_desktop(app_name, exe, args)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|err| format!("XDG autostart ディレクトリ作成失敗: {err}"))?;
+                .map_err(|err| format!("Failed to create XDG autostart directory: {err}"))?;
         }
         std::fs::write(&path, entry.as_bytes())
-            .map_err(|err| format!("XDG autostart 書込失敗: {err}"))?;
+            .map_err(|err| format!("Failed to write XDG autostart entry: {err}"))?;
         if let Some((legacy_path, _)) = legacy {
             remove_autostart_file(&legacy_path)?;
         }
@@ -2007,6 +2030,23 @@ mod tests {
             Some(true)
         );
         assert_eq!(parse_linux_dark_mode("'default'", "'Adwaita'"), Some(false));
+    }
+
+    #[test]
+    fn zenity_color_parser_rejects_non_ascii_and_invalid_hex() {
+        assert_eq!(parse_zenity_color_rgb("#ff8000"), Some((0xff, 0x80, 0x00)));
+        assert_eq!(parse_zenity_color_rgb("#0A1b2C"), Some((0x0a, 0x1b, 0x2c)));
+
+        for invalid_six_byte in ["#ああ", "#ééé", "#😀aa", "#aééa"] {
+            assert_eq!(invalid_six_byte.len(), 7);
+            assert_eq!(
+                parse_zenity_color_rgb(invalid_six_byte),
+                None,
+                "{invalid_six_byte:?}"
+            );
+        }
+
+        assert_eq!(parse_zenity_color_rgb("#zzzzzz"), None);
     }
 
     #[test]

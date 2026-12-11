@@ -91,7 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     )
     .with_async_close(true);
 
-    run(config, CompatEditor, None)
+    run(config, CompatEditor)
 }
 
 #[cfg(test)]

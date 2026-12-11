@@ -4,13 +4,12 @@
 
 // Reusable Servo desktop WebView host (public API stabilized in Milestone D).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use euclid::Scale;
@@ -42,6 +41,12 @@ use winit::window::{
 
 use crate::bridge::{self, AsyncCallId, BridgeCommand, DevOrigin, WindowCommand};
 use crate::embedder_ui::{self, PopupMenuEntry};
+use crate::host_state::{
+    self, AsyncByteBudget, AsyncWorkers, AttentionLevel, MAX_CHILD_WINDOWS, MAX_PENDING_CAPTURES,
+    MAX_PENDING_IPC, MAX_PENDING_PAGE_EVENTS, MAX_SET_WINDOW_SIZE, MIN_SET_WINDOW_SIZE,
+    MoveDebounce, ResizeEdge, close_poll_deadline, close_timed_out, parse_attention_level,
+    parse_bridge_bool, parse_resize_edge, parse_size_request, queue_request,
+};
 use crate::input;
 use crate::lifecycle::{self, Action as LifecycleAction, Lifecycle, Phase as LifecyclePhase};
 use crate::platform_services::{
@@ -53,22 +58,9 @@ use crate::window_state;
 #[path = "window_messaging.rs"]
 mod window_messaging;
 
-const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const BEFORE_CLOSE_SCRIPT: &str = "typeof window.__draconiumBeforeClose === 'function' ? window.__draconiumBeforeClose() === true : true";
-/// Ignore `WindowEvent::Moved` shortly after startup or programmatic moves so
-/// OS placement events do not clobber the user's saved position.
-const PROGRAMMATIC_MOVE_GRACE: Duration = Duration::from_millis(300);
-/// Hard cap on simultaneously open child windows per host process.
-const MAX_CHILD_WINDOWS: usize = 4;
-const MAX_PENDING_CAPTURES: usize = 4;
-const MAX_PENDING_IPC: usize = 32;
-const MAX_PENDING_IPC_BYTES: usize = 48 * 1024 * 1024;
-const MAX_PENDING_PAGE_EVENTS: usize = 32;
-const MAX_ASYNC_WORKERS: usize = 4;
 
 /// Public re-exports forming the stable host API surface for hosted apps.
 pub use crate::policy::Capabilities;
@@ -76,12 +68,131 @@ pub use crate::window_state::{
     LogicalPosition as HostLogicalPosition, LogicalSize as HostLogicalSize, Presentation,
 };
 
+/// Result returned by [`AutomationContext::start_eval`] without exposing engine-specific JS types.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AutomationJsValue {
+    Boolean(bool),
+    Number(f64),
+    String(String),
+    Other(String),
+}
+
+fn js_value_to_automation(value: JSValue) -> AutomationJsValue {
+    match value {
+        JSValue::Boolean(b) => AutomationJsValue::Boolean(b),
+        JSValue::Number(n) => AutomationJsValue::Number(n),
+        JSValue::String(s) => AutomationJsValue::String(s),
+        other => AutomationJsValue::Other(format!("{other:?}")),
+    }
+}
+
+/// Host automation handle passed to [`HostAutomation::tick`] on each event-loop iteration.
+pub struct AutomationContext<'a> {
+    webview: &'a WebView,
+    servo: &'a Servo,
+    delegate: &'a Rc<Delegate>,
+    mouse_position: &'a mut DevicePoint,
+    eval_result: &'a Rc<RefCell<Option<Result<AutomationJsValue, String>>>>,
+    eval_pending: &'a mut bool,
+    wake_until: &'a mut Option<Instant>,
+}
+
+impl AutomationContext<'_> {
+    /// Returns `true` once the primary page has finished loading and painted a frame.
+    pub fn is_page_ready(&self) -> bool {
+        self.webview.load_status() == LoadStatus::Complete
+            && self.delegate.geometry.has_painted.get()
+    }
+
+    /// Returns `true` when the host window is ready to exit (`should_exit`).
+    pub fn is_exiting(&self) -> bool {
+        self.delegate.lifecycle.should_exit.get()
+    }
+
+    /// Returns `true` while an asynchronous before-close / lifecycle check is in flight.
+    pub fn is_closing(&self) -> bool {
+        self.delegate.lifecycle.close_in_progress.get()
+    }
+
+    /// Evaluates `script` inside the primary WebView and wakes the event loop when finished.
+    pub fn start_eval(&mut self, script: &str) {
+        *self.eval_pending = true;
+        *self.eval_result.borrow_mut() = None;
+        let slot = self.eval_result.clone();
+        let waker = self.delegate.runtime.waker.clone();
+        self.webview.evaluate_javascript(script, move |res| {
+            let mapped = res
+                .map(js_value_to_automation)
+                .map_err(|err| format!("{err:?}"));
+            *slot.borrow_mut() = Some(mapped);
+            waker.wake();
+        });
+        self.servo.spin_event_loop();
+    }
+
+    /// Polls the completion of the latest [`Self::start_eval`] request, if available.
+    pub fn take_eval(&mut self) -> Option<Result<AutomationJsValue, String>> {
+        if !*self.eval_pending {
+            return None;
+        }
+        let result = self.eval_result.borrow_mut().take()?;
+        *self.eval_pending = false;
+        Some(result)
+    }
+
+    /// Dispatches a synthetic pointer move and delta-line wheel event to the primary WebView.
+    pub fn send_wheel_lines(&mut self, x: f64, y: f64) {
+        let point = DevicePoint::new(300.0, 300.0);
+        *self.mouse_position = point;
+        self.webview
+            .notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point.into())));
+        self.webview
+            .notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                WheelDelta {
+                    x,
+                    y,
+                    z: 0.0,
+                    mode: WheelMode::DeltaLine,
+                },
+                point.into(),
+                servo::Modifiers::empty(),
+            )));
+        self.servo.spin_event_loop();
+    }
+
+    /// Initiates the host close flow (including any configured before-close guard).
+    pub fn request_close(&self) {
+        request_close(self.webview, self.delegate);
+        self.servo.spin_event_loop();
+    }
+
+    /// Requests the host event loop to exit cleanly.
+    pub fn request_exit(&self) {
+        self.delegate.lifecycle.should_exit.set(true);
+        self.delegate.runtime.waker.wake();
+    }
+
+    /// Requests a wake-up on or before `deadline` while driving an automation state machine.
+    pub fn wake_at(&mut self, deadline: Instant) {
+        *self.wake_until = Some(match *self.wake_until {
+            Some(existing) => existing.min(deadline),
+            None => deadline,
+        });
+    }
+}
+
+/// Optional automation driver attached via [`HostConfig::with_automation`].
+pub trait HostAutomation: 'static {
+    /// Executes one automation step per event-loop turn (and once right before exit).
+    fn tick(&mut self, ctx: &mut AutomationContext<'_>);
+}
+
 /// Configuration required by the Draconium WebView host to launch a local UI.
 ///
 /// Construct with [`HostConfig::new`] (which sets minimal, locked-down defaults)
 /// and customize via the fluent `with_*` builders before passing to [`run`].
 pub struct HostConfig {
-    pub title: &'static str,
+    pub title: String,
     pub url: Url,
     pub window: WindowConfig,
     /// Directory holding the bundled UI assets. When set, the host serves
@@ -103,9 +214,9 @@ pub struct HostConfig {
     /// Raw CLI arguments forwarded to the primary instance when `--single-instance` exits early.
     pub raw_args: Vec<String>,
     /// Registry value name under `HKCU\...\Run` for `Draconium.autostart`.
-    pub autostart_app_name: &'static str,
+    pub autostart_app_name: String,
     /// Default CLI flags appended to the executable path when registering autostart / URI schemes.
-    pub autostart_args: Vec<&'static str>,
+    pub autostart_args: Vec<String>,
     /// Directory where structured `.crash.json` reports are written on WebView crash or Rust panic.
     pub crash_dir: PathBuf,
     /// Declarative per-app security capability policy (Stage 1).
@@ -122,14 +233,16 @@ pub struct HostConfig {
     pub allow_reload_shortcuts: bool,
     /// Wait for an opted-in page to finish saving before a native close or reload.
     pub allow_async_close: bool,
+    /// Optional headless automation / self-test driver attached by the caller.
+    pub automation: Option<Box<dyn HostAutomation>>,
 }
 
 impl HostConfig {
     /// Creates a host configuration with conservative defaults: a standard
     /// 1000x720 window, minimal capabilities, and no privileged OS hooks.
-    pub fn new(title: &'static str, url: Url) -> Self {
+    pub fn new(title: impl Into<String>, url: Url) -> Self {
         Self {
-            title,
+            title: title.into(),
             url,
             window: WindowConfig::default(),
             asset_root: None,
@@ -140,7 +253,7 @@ impl HostConfig {
             instance_tag: "Local\\Draconium".to_owned(),
             initial_deep_link: None,
             raw_args: Vec::new(),
-            autostart_app_name: "Draconium",
+            autostart_app_name: "Draconium".to_owned(),
             autostart_args: Vec::new(),
             crash_dir: platform_services::default_crash_dir(),
             capabilities: Capabilities::restricted(),
@@ -150,7 +263,14 @@ impl HostConfig {
             native_tooltips: false,
             allow_reload_shortcuts: true,
             allow_async_close: false,
+            automation: None,
         }
+    }
+
+    /// Sets the window title used at startup and as the fallback after title resets.
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
     }
 
     /// Opts in to native Windows tooltip display on the main and child windows.
@@ -217,9 +337,13 @@ impl HostConfig {
         self
     }
 
-    pub fn with_autostart(mut self, app_name: &'static str, args: Vec<&'static str>) -> Self {
-        self.autostart_app_name = app_name;
-        self.autostart_args = args;
+    pub fn with_autostart<I, S>(mut self, app_name: impl Into<String>, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.autostart_app_name = app_name.into();
+        self.autostart_args = args.into_iter().map(Into::into).collect();
         self
     }
 
@@ -256,6 +380,12 @@ impl HostConfig {
 
     pub fn with_reload_shortcuts(mut self, enabled: bool) -> Self {
         self.allow_reload_shortcuts = enabled;
+        self
+    }
+
+    /// Attaches a non-interactive automation / self-test driver to this host run.
+    pub fn with_automation(mut self, automation: impl HostAutomation + 'static) -> Self {
+        self.automation = Some(Box::new(automation));
         self
     }
 }
@@ -411,7 +541,7 @@ pub trait HostHandler {
 
     /// Optional background poll hook returning `(event_name, json_payload)` to
     /// push into the page via `window.Draconium.on(event_name, ...)`.
-    fn poll_background_event(&mut self) -> Option<(&'static str, String)> {
+    fn poll_background_event(&mut self) -> Option<(Cow<'static, str>, String)> {
         None
     }
 }
@@ -433,13 +563,9 @@ pub fn resolve_ui_path_from(
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        for candidate in [
-            cwd.join(manifest_relative),
-            cwd.join("probes").join("servo").join(manifest_relative),
-        ] {
-            if candidate.is_file() {
-                return candidate;
-            }
+        let candidate = cwd.join(manifest_relative);
+        if candidate.is_file() {
+            return candidate;
         }
     }
     base_dir.join(manifest_relative)
@@ -483,7 +609,7 @@ pub fn try_resolve_app_url_from(
     let root = valid_local.as_ref().map(|(_, parent)| parent.clone());
     if let Some(raw_dev) = dev_url {
         let origin = DevOrigin::parse(raw_dev)?;
-        let url = Url::parse(&origin.initial_url)
+        let url = Url::parse(origin.initial_url())
             .map_err(|err| format!("--dev-url is not a valid URL: {err}"))?;
         return Ok((url, root));
     }
@@ -553,17 +679,17 @@ pub fn resolve_app_url(
 pub fn run(
     mut config: HostConfig,
     handler: impl HostHandler + 'static,
-    self_test: Option<String>,
 ) -> Result<(), Box<dyn Error>> {
     let window_limits = effective_window_limits(&config)?;
     crate::protocol::validate_embedded_assets(config.embedded_assets)?;
     if let Some(raw_addr) = config.devtools_addr.take() {
         config.devtools_addr = Some(platform_services::validate_devtools_addr(&raw_addr)?);
     }
+    // Another caller in the same process may already have installed a CryptoProvider.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let crash_dir_for_panic = config.crash_dir.clone();
-    let app_title_for_panic = config.title;
+    let app_title_for_panic = config.title.clone();
     let url_for_panic = config.url.to_string();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -579,12 +705,13 @@ pub fn run(
                 .location()
                 .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
             let report = platform_services::CrashReport::new(
-                app_title_for_panic,
+                &app_title_for_panic,
                 &url_for_panic,
                 "rust-panic",
                 &reason,
                 location,
             );
+            // Already unwinding inside a panic hook; secondary crash-report I/O failures cannot be propagated.
             let _ = platform_services::write_crash_report(&crash_dir_for_panic, &report);
         }
         prev_hook(info);
@@ -592,12 +719,15 @@ pub fn run(
 
     let event_loop = EventLoop::<HostEvent>::with_user_event().build()?;
     let screenshot_job = config.screenshot_path.clone().map(ScreenshotJob::new);
-    let self_test = self_test.map(|name| SelfTestRunner::new(&name));
+    let automation = config.automation.take();
     let mut app = App {
         waker: Waker(event_loop.create_proxy()),
         config: Some(config),
         handler: Some(Box::new(handler)),
-        self_test,
+        automation,
+        automation_eval: Rc::new(RefCell::new(None)),
+        automation_eval_pending: false,
+        automation_wake_until: None,
         screenshot_job,
         state: None,
         window_limits,
@@ -614,7 +744,10 @@ struct App {
     waker: Waker,
     config: Option<HostConfig>,
     handler: Option<Box<dyn HostHandler>>,
-    self_test: Option<SelfTestRunner>,
+    automation: Option<Box<dyn HostAutomation>>,
+    automation_eval: Rc<RefCell<Option<Result<AutomationJsValue, String>>>>,
+    automation_eval_pending: bool,
+    automation_wake_until: Option<Instant>,
     screenshot_job: Option<ScreenshotJob>,
     state: Option<State>,
     window_limits: (window_state::LogicalSize, window_state::LogicalSize),
@@ -675,48 +808,8 @@ enum PendingAsyncTask {
     },
 }
 
-#[derive(Clone, Default)]
-struct AsyncWorkers {
-    active: Arc<AtomicUsize>,
-}
-
-impl AsyncWorkers {
-    fn try_reserve(&self) -> Result<WorkerSlot, String> {
-        let mut active = self.active.load(Ordering::Relaxed);
-        while active < MAX_ASYNC_WORKERS {
-            match self.active.compare_exchange_weak(
-                active,
-                active + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(WorkerSlot(self.clone())),
-                Err(observed) => active = observed,
-            }
-        }
-        Err("バックグラウンド処理が混雑しています。完了後に再試行してください".to_owned())
-    }
-}
-
-struct WorkerSlot(AsyncWorkers);
-
-impl Drop for WorkerSlot {
-    fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-fn queue_request<T>(queue: &RefCell<VecDeque<T>>, limit: usize, request: T) -> Result<(), String> {
-    let mut queue = queue.borrow_mut();
-    if queue.len() >= limit {
-        return Err("ホストの要求キューが満杯です。完了後に再試行してください".to_owned());
-    }
-    queue.push_back(request);
-    Ok(())
-}
-
 struct PageEvent {
-    name: &'static str,
+    name: Cow<'static, str>,
     json: String,
 }
 
@@ -731,7 +824,7 @@ struct FileDropState {
 
 impl FileDropState {
     fn hover(&mut self, delegate: &Delegate, webview: &WebView) {
-        if delegate.capabilities.allow_file_drop && !self.hovering {
+        if delegate.security.capabilities.allow_file_drop && !self.hovering {
             self.hovering = true;
             if webview.load_status() == LoadStatus::Complete {
                 delegate.dispatch_page_event(webview, "file-drop-hover", "{}");
@@ -747,7 +840,7 @@ impl FileDropState {
 
     fn drop_file(&mut self, delegate: &Delegate, path: PathBuf) {
         self.hovering = false;
-        if !delegate.capabilities.allow_file_drop {
+        if !delegate.security.capabilities.allow_file_drop {
             return;
         }
         if self
@@ -758,8 +851,8 @@ impl FileDropState {
             *self = Self::default();
         }
         if self.paths.is_empty() {
-            self.position = current_drop_position(&delegate.window);
-            self.document = Some(delegate.document.lease());
+            self.position = current_drop_position(&delegate.runtime.window);
+            self.document = Some(delegate.security.document.lease());
         }
         if self.paths.len() < platform_services::MAX_CAPABILITY_TOKENS {
             self.paths.push(path);
@@ -787,11 +880,15 @@ impl FileDropState {
         if !delegate.is_active_page_origin(webview) {
             return false;
         }
-        let files = delegate.files.borrow_mut().register_batch_json(&dropped);
+        let files = delegate
+            .security
+            .files
+            .borrow_mut()
+            .register_batch_json(&dropped);
         let coordinates = match position {
             Some(position) => {
-                let scale =
-                    delegate.window.scale_factor().max(0.1) * f64::from(webview.page_zoom());
+                let scale = delegate.runtime.window.scale_factor().max(0.1)
+                    * f64::from(webview.page_zoom());
                 let x = (f64::from(position.x) / scale).round();
                 let y = (f64::from(position.y) / scale).round();
                 format!(r#""x":{x},"y":{y}"#)
@@ -809,27 +906,23 @@ impl FileDropState {
 fn current_drop_position(window: &Window) -> Option<PhysicalPosition<i32>> {
     #[cfg(target_os = "windows")]
     {
-        #[repr(C)]
-        struct Point {
-            x: i32,
-            y: i32,
-        }
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn GetCursorPos(point: *mut Point) -> i32;
-            fn ScreenToClient(hwnd: isize, point: *mut Point) -> i32;
-        }
-        let mut point = Point { x: 0, y: 0 };
+        let mut point = crate::win32_ffi::Point::default();
         let hwnd = hwnd_of(window);
         // SAFETY: point storage is live for both User32 calls; hwnd comes from winit.
         if hwnd != 0
-            && unsafe { GetCursorPos(&mut point) != 0 && ScreenToClient(hwnd, &mut point) != 0 }
+            && unsafe {
+                crate::win32_ffi::GetCursorPos(&mut point) != 0
+                    && crate::win32_ffi::ScreenToClient(hwnd, &mut point) != 0
+            }
         {
             return Some(PhysicalPosition::new(point.x, point.y));
         }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = window;
+    {
+        // Drop-coordinate cursor query is only available on Windows.
+        let _ = window;
+    }
     None
 }
 
@@ -867,8 +960,29 @@ struct State {
     file_drop: FileDropState,
 }
 
-// The delegate does not own the WebView, avoiding any reference cycle.
-struct Delegate {
+/// Core event-loop, window, and handler references for a hosted WebView.
+struct HostRuntime {
+    window: Rc<Window>,
+    waker: Waker,
+    handler: Rc<RefCell<Box<dyn HostHandler>>>,
+    crash_dir: PathBuf,
+    non_interactive: bool,
+}
+
+/// Origin confinement, capability ACL, and document-scoped resource handles.
+struct SecurityContext {
+    session_token: String,
+    capabilities: Capabilities,
+    dev_origin: Option<DevOrigin>,
+    initial_url: Url,
+    initial_file_dir: Option<PathBuf>,
+    files: RefCell<FileAccessRegistry>,
+    directory_watches: RefCell<crate::file_watch::DirectoryWatches>,
+    document: lifecycle::DocumentLifetime,
+}
+
+/// Window bounds, title, visibility, paint/animation flags, and move persistence debounce.
+struct WindowGeometryState {
     default_title: String,
     explicit_title: RefCell<Option<String>>,
     last_observed_fullscreen: Cell<bool>,
@@ -876,35 +990,37 @@ struct Delegate {
     last_inner_size: Cell<PhysicalSize<u32>>,
     min_size: window_state::LogicalSize,
     max_size: window_state::LogicalSize,
-    window: Rc<Window>,
-    waker: Waker,
-    handler: Rc<RefCell<Box<dyn HostHandler>>>,
-    session_token: String,
-    capabilities: Capabilities,
-    dev_origin: Option<DevOrigin>,
-    initial_url: Url,
-    initial_file_dir: Option<PathBuf>,
-    autostart_app_name: &'static str,
-    autostart_args: Vec<&'static str>,
-    crash_dir: PathBuf,
-    files: RefCell<FileAccessRegistry>,
-    directory_watches: RefCell<crate::file_watch::DirectoryWatches>,
-    document: lifecycle::DocumentLifetime,
+    window_visible: Cell<bool>,
+    animating: Cell<bool>,
+    has_painted: Cell<bool>,
+    move_debounce: MoveDebounce,
+}
+
+/// OS-level integrations (autostart, system tray, presentations, dark mode).
+struct PlatformIntegration {
+    autostart_app_name: String,
+    autostart_args: Vec<String>,
     tray: Option<Rc<TrayHandle>>,
     presentations: bool,
     tray_active: bool,
     close_to_tray: bool,
-    non_interactive: bool,
-    allow_reload_shortcuts: bool,
     dark_theme: Cell<bool>,
-    window_visible: Cell<bool>,
+}
+
+/// Native input, keyboard shortcuts, IME, and tracking tooltip state.
+struct InputUiState {
+    allow_reload_shortcuts: bool,
+    primary_down: Cell<bool>,
     input_method: Cell<Option<EmbedderControlId>>,
     #[cfg(target_os = "windows")]
     tooltip: RefCell<Option<(EmbedderControlId, crate::native_tooltip::NativeTooltip)>>,
     #[cfg(target_os = "windows")]
     native_tooltips: bool,
-    animating: Cell<bool>,
-    has_painted: Cell<bool>,
+}
+
+/// Close, reload, exit, and asynchronous before-close lifecycle coordination.
+struct LifecycleState {
+    allow_async_close: bool,
     close_in_progress: Cell<bool>,
     close_started_at: Cell<Option<Instant>>,
     should_exit: Cell<bool>,
@@ -912,17 +1028,17 @@ struct Delegate {
     reload_in_progress: Cell<bool>,
     reload_requested: Cell<bool>,
     hard_reload_requested: Cell<bool>,
-    allow_async_close: bool,
-    lifecycle: Lifecycle,
-    primary_down: Cell<bool>,
-    pending_move: Cell<Option<(window_state::LogicalPosition, Instant)>>,
-    ignore_move_until: Cell<Option<Instant>>,
+    controller: Lifecycle,
+}
+
+/// Bounded queues and cross-window broker state for host/page IPC.
+struct IpcBridgeState {
     pending_captures: RefCell<VecDeque<PendingCapture>>,
     capture_in_progress: Cell<bool>,
     pending_session_ops: RefCell<VecDeque<PendingSessionOp>>,
     pending_child_windows: RefCell<VecDeque<PendingChildWindow>>,
     pending_async_tasks: RefCell<VecDeque<PendingAsyncTask>>,
-    pending_async_bytes: Cell<usize>,
+    pending_async_bytes: AsyncByteBudget,
     pending_page_events: RefCell<VecDeque<PageEvent>>,
     async_workers: AsyncWorkers,
     cached_site_data_json: RefCell<String>,
@@ -931,40 +1047,32 @@ struct Delegate {
     window_message_primary: bool,
 }
 
-const MIN_SET_WINDOW_SIZE: window_state::LogicalSize = window_state::LogicalSize::new(200, 120);
-const MAX_SET_WINDOW_SIZE: window_state::LogicalSize = window_state::LogicalSize::new(7680, 4320);
+// The delegate does not own the WebView, avoiding any reference cycle.
+struct Delegate {
+    runtime: HostRuntime,
+    security: SecurityContext,
+    geometry: WindowGeometryState,
+    platform: PlatformIntegration,
+    input_ui: InputUiState,
+    lifecycle: LifecycleState,
+    ipc: IpcBridgeState,
+}
 
 fn effective_window_limits(
     config: &HostConfig,
 ) -> Result<(window_state::LogicalSize, window_state::LogicalSize), String> {
-    let min = config.window.min_size.map_or(MIN_SET_WINDOW_SIZE, |size| {
-        window_state::LogicalSize::new(
-            size.width.max(MIN_SET_WINDOW_SIZE.width),
-            size.height.max(MIN_SET_WINDOW_SIZE.height),
-        )
-    });
-    let max = config.window.max_size.map_or(MAX_SET_WINDOW_SIZE, |size| {
-        window_state::LogicalSize::new(
-            size.width.min(MAX_SET_WINDOW_SIZE.width),
-            size.height.min(MAX_SET_WINDOW_SIZE.height),
-        )
-    });
-    let inconsistent_os_limits = config
-        .window
-        .min_size
-        .zip(config.window.max_size)
-        .is_some_and(|(min, max)| min.width > max.width || min.height > max.height);
-    if inconsistent_os_limits
-        || (config.capabilities.allow_window_sizing
-            && (min.width > max.width || min.height > max.height))
-    {
-        return Err("Window size limits do not overlap with the permitted dimensions".to_owned());
-    }
-    Ok((min, max))
+    let min_pair = config.window.min_size.map(|s| (s.width, s.height));
+    let max_pair = config.window.max_size.map(|s| (s.width, s.height));
+    let ((min_w, min_h), (max_w, max_h)) = host_state::compute_effective_window_limits(
+        min_pair,
+        max_pair,
+        config.capabilities.allow_window_sizing,
+    )?;
+    Ok((
+        window_state::LogicalSize::new(min_w, min_h),
+        window_state::LogicalSize::new(max_w, max_h),
+    ))
 }
-
-/// How long a move burst must be quiet before its final position is saved.
-const MOVE_SAVE_QUIET: Duration = Duration::from_millis(400);
 
 fn clears_tooltip(event: &WindowEvent) -> bool {
     matches!(
@@ -993,6 +1101,7 @@ fn hwnd_of(window: &Window) -> isize {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        // Native HWND is only queried on Windows for Win32 dialogs, menus, and tooltips.
         let _ = window;
         0
     }
@@ -1060,7 +1169,7 @@ impl Delegate {
     fn paint_frame(&self, webview: &WebView, rendering_context: &WindowRenderingContext) {
         webview.paint();
         rendering_context.present();
-        self.has_painted.set(true);
+        self.geometry.has_painted.set(true);
     }
 
     fn resize_viewport(
@@ -1070,10 +1179,15 @@ impl Delegate {
         servo: &Servo,
         size: PhysicalSize<u32>,
     ) -> bool {
-        if size.width == 0 || size.height == 0 || self.last_inner_size.replace(size) == size {
+        if size.width == 0
+            || size.height == 0
+            || self.geometry.last_inner_size.replace(size) == size
+        {
             return false;
         }
-        let _ = rendering_context.make_current();
+        if let Err(err) = rendering_context.make_current() {
+            eprintln!("[window] Failed to make rendering context current before resize: {err:?}");
+        }
         webview.resize(size);
         self.sync_fullscreen(webview);
         servo.spin_event_loop();
@@ -1083,24 +1197,33 @@ impl Delegate {
     fn dispatch_page_event(&self, webview: &WebView, name: &str, json: &str) {
         if self.is_active_page_origin(webview)
             && let Some(script) =
-                bridge::dispatch_script_for_origin(self.initial_url.as_str(), name, json)
+                bridge::dispatch_script_for_origin(self.security.initial_url.as_str(), name, json)
         {
             webview.evaluate_javascript(script, |_| {});
         }
     }
 
-    fn dispatch_when_loaded(&self, webview: &WebView, name: &'static str, json: String) {
+    fn dispatch_when_loaded(
+        &self,
+        webview: &WebView,
+        name: impl Into<Cow<'static, str>>,
+        json: String,
+    ) {
+        let name = name.into();
         if webview.load_status() == LoadStatus::Complete {
             self.flush_page_events(webview);
-            self.dispatch_page_event(webview, name, &json);
-        } else if queue_request(
-            &self.pending_page_events,
-            MAX_PENDING_PAGE_EVENTS,
-            PageEvent { name, json },
-        )
-        .is_err()
-        {
-            eprintln!("[host event] Dropped {name}: the page event queue is full");
+            self.dispatch_page_event(webview, &name, &json);
+        } else {
+            let event_name = name.clone();
+            if queue_request(
+                &self.ipc.pending_page_events,
+                MAX_PENDING_PAGE_EVENTS,
+                PageEvent { name, json },
+            )
+            .is_err()
+            {
+                eprintln!("[host event] Dropped {event_name}: the page event queue is full");
+            }
         }
     }
 
@@ -1108,41 +1231,43 @@ impl Delegate {
         if webview.load_status() != LoadStatus::Complete {
             return false;
         }
-        let events = std::mem::take(&mut *self.pending_page_events.borrow_mut());
+        let events = std::mem::take(&mut *self.ipc.pending_page_events.borrow_mut());
         if events.is_empty() {
             return false;
         }
         for event in events {
-            self.dispatch_page_event(webview, event.name, &event.json);
+            self.dispatch_page_event(webview, &event.name, &event.json);
         }
         true
     }
 
     fn queue_async(&self, task: PendingAsyncTask, bytes: usize) -> Result<String, String> {
-        let queued = self.pending_async_bytes.get();
-        if bytes > MAX_PENDING_IPC_BYTES - queued {
-            return Err("非同期要求のデータサイズがキューの上限を超えています".to_owned());
+        self.ipc.pending_async_bytes.try_reserve(bytes)?;
+        if let Err(err) = queue_request(&self.ipc.pending_async_tasks, MAX_PENDING_IPC, task) {
+            self.ipc.pending_async_bytes.release(bytes);
+            return Err(err);
         }
-        queue_request(&self.pending_async_tasks, MAX_PENDING_IPC, task)?;
-        self.pending_async_bytes.set(queued + bytes);
-        self.waker.wake();
+        self.runtime.waker.wake();
         Ok("queued".to_owned())
     }
 
     fn revoke_document_access(&self) {
-        self.document.revoke();
-        self.files.borrow_mut().clear();
-        self.directory_watches.borrow_mut().clear();
-        self.window_messages.borrow_mut().revoke(self.window.id());
-        self.pending_async_tasks.borrow_mut().clear();
-        self.pending_async_bytes.set(0);
-        self.pending_captures.borrow_mut().clear();
-        self.pending_session_ops.borrow_mut().clear();
-        self.pending_child_windows.borrow_mut().clear();
+        self.security.document.revoke();
+        self.security.files.borrow_mut().clear();
+        self.security.directory_watches.borrow_mut().clear();
+        self.ipc
+            .window_messages
+            .borrow_mut()
+            .revoke(self.runtime.window.id());
+        self.ipc.pending_async_tasks.borrow_mut().clear();
+        self.ipc.pending_async_bytes.clear();
+        self.ipc.pending_captures.borrow_mut().clear();
+        self.ipc.pending_session_ops.borrow_mut().clear();
+        self.ipc.pending_child_windows.borrow_mut().clear();
         self.dismiss_native_tooltip();
-        if self.lifecycle.current().is_some() {
-            self.lifecycle.deny();
-            self.waker.wake();
+        if self.lifecycle.controller.current().is_some() {
+            self.lifecycle.controller.deny();
+            self.runtime.waker.wake();
         }
     }
 
@@ -1151,10 +1276,10 @@ impl Delegate {
         call_id: AsyncCallId,
         job: impl FnOnce(&lifecycle::DocumentLease) -> Result<String, String> + Send + 'static,
     ) -> Result<String, String> {
-        let slot = self.async_workers.try_reserve()?;
-        let waker = self.waker.clone();
-        let target_window = self.window.id();
-        let document = self.document.lease();
+        let slot = self.ipc.async_workers.try_reserve()?;
+        let waker = self.runtime.waker.clone();
+        let target_window = self.runtime.window.id();
+        let document = self.security.document.lease();
         std::thread::Builder::new()
             .name("draconium-ipc".to_owned())
             .spawn(move || {
@@ -1172,13 +1297,13 @@ impl Delegate {
                 };
                 send_async_reply(&waker, target_window, call_id, ok, payload, false);
             })
-            .map_err(|err| format!("バックグラウンド処理を開始できませんでした: {err}"))?;
+            .map_err(|err| format!("Failed to spawn background worker: {err}"))?;
         Ok("queued".to_owned())
     }
 
     fn sync_fullscreen(&self, webview: &WebView) {
-        let observed = self.window.fullscreen().is_some();
-        if self.last_observed_fullscreen.replace(observed) != observed {
+        let observed = self.runtime.window.fullscreen().is_some();
+        if self.geometry.last_observed_fullscreen.replace(observed) != observed {
             let data = if observed { "\"true\"" } else { "\"false\"" };
             webview
                 .evaluate_javascript(bridge::dispatch_script("fullscreen-changed", data), |_| {});
@@ -1186,7 +1311,8 @@ impl Delegate {
     }
 
     fn set_fullscreen(&self, webview: &WebView, enabled: bool) {
-        self.window
+        self.runtime
+            .window
             .set_fullscreen(enabled.then_some(Fullscreen::Borderless(None)));
         self.sync_fullscreen(webview);
     }
@@ -1199,13 +1325,13 @@ impl Delegate {
         composing: bool,
         is_synthetic: bool,
     ) -> bool {
-        let consumed = self.consumed_f11.get() == Some(event.physical_key);
+        let consumed = self.geometry.consumed_f11.get() == Some(event.physical_key);
         if event.repeat || is_synthetic {
             return consumed;
         }
         if event.state == ElementState::Released {
             if consumed {
-                self.consumed_f11.set(None);
+                self.geometry.consumed_f11.set(None);
             }
             return consumed;
         }
@@ -1214,14 +1340,14 @@ impl Delegate {
         }
         if composing
             || !modifiers.is_empty()
-            || self.non_interactive
-            || !self.capabilities.allow_window_sizing
+            || self.runtime.non_interactive
+            || !self.security.capabilities.allow_window_sizing
         {
-            self.consumed_f11.set(None);
+            self.geometry.consumed_f11.set(None);
             return false;
         }
-        self.consumed_f11.set(Some(event.physical_key));
-        self.set_fullscreen(webview, self.window.fullscreen().is_none());
+        self.geometry.consumed_f11.set(Some(event.physical_key));
+        self.set_fullscreen(webview, self.runtime.window.fullscreen().is_none());
         true
     }
 
@@ -1229,15 +1355,16 @@ impl Delegate {
     /// `force`, save immediately (presentation switch / reload / close);
     /// otherwise save only once the move burst has been quiet for a while.
     fn is_active_page_origin(&self, webview: &WebView) -> bool {
-        let trusted_launch_origin = bridge::has_supported_origin(self.initial_url.as_str())
-            && (!bridge::is_file_url(self.initial_url.as_str()) || self.initial_file_dir.is_some());
+        let initial_url = self.security.initial_url.as_str();
+        let trusted_launch_origin = bridge::has_supported_origin(initial_url)
+            && (!bridge::is_file_url(initial_url) || self.security.initial_file_dir.is_some());
         trusted_launch_origin
             && webview.url().is_none_or(|current| {
                 bridge::allows_navigation_for_origin_with_fs(
                     current.as_str(),
-                    self.initial_url.as_str(),
-                    self.initial_file_dir.as_deref(),
-                    self.dev_origin.as_ref(),
+                    initial_url,
+                    self.security.initial_file_dir.as_deref(),
+                    self.security.dev_origin.as_ref(),
                 )
             })
     }
@@ -1246,12 +1373,12 @@ impl Delegate {
         webview.load_status() == LoadStatus::Complete
             && webview.url().is_some()
             && self.is_active_page_origin(webview)
-            && !self.close_in_progress.get()
-            && !self.should_exit.get()
-            && !self.exit_requested.get()
-            && !self.reload_requested.get()
-            && !self.hard_reload_requested.get()
-            && !self.reload_in_progress.get()
+            && !self.lifecycle.close_in_progress.get()
+            && !self.lifecycle.should_exit.get()
+            && !self.lifecycle.exit_requested.get()
+            && !self.lifecycle.reload_requested.get()
+            && !self.lifecycle.hard_reload_requested.get()
+            && !self.lifecycle.reload_in_progress.get()
     }
 
     fn handle_window_message(
@@ -1263,14 +1390,14 @@ impl Delegate {
         if !self.accepts_window_messages(webview) {
             return Err("window_message_document_not_ready".to_owned());
         }
-        let window = self.window.id();
-        let mut broker = self.window_messages.borrow_mut();
+        let window = self.runtime.window.id();
+        let mut broker = self.ipc.window_messages.borrow_mut();
         match command {
             WindowCommand::WindowMessageConnect => broker
                 .register(
                     window,
-                    self.window_message_primary,
-                    &self.window_message_lifetime,
+                    self.ipc.window_message_primary,
+                    &self.ipc.window_message_lifetime,
                     payload,
                     bridge::generate_session_token,
                 )
@@ -1302,12 +1429,15 @@ impl Delegate {
                     return Err("invalid_window_message".to_owned());
                 };
                 if !window_messaging::valid_scope(peer)
-                    || !self.capabilities.permits_window_message_topic(topic)
+                    || !self
+                        .security
+                        .capabilities
+                        .permits_window_message_topic(topic)
                 {
                     return Err("window_message_not_permitted".to_owned());
                 }
                 broker.queue(window, scope, peer, topic, json)?;
-                self.waker.wake();
+                self.runtime.waker.wake();
                 Ok("queued".to_owned())
             }
             _ => Err("invalid_window_message_command".to_owned()),
@@ -1315,41 +1445,44 @@ impl Delegate {
     }
 
     fn flush_pending_move(&self, force: bool) {
-        let Some((position, at)) = self.pending_move.get() else {
-            return;
-        };
-        if !force && at.elapsed() < MOVE_SAVE_QUIET {
-            return;
+        if let Some((x, y)) = self
+            .geometry
+            .move_debounce
+            .take_ready(force, Instant::now())
+        {
+            self.runtime
+                .handler
+                .borrow_mut()
+                .on_window_moved(window_state::LogicalPosition::new(x, y));
         }
-        self.pending_move.set(None);
-        self.handler.borrow_mut().on_window_moved(position);
     }
 
     fn dismiss_native_tooltip(&self) {
         #[cfg(target_os = "windows")]
-        self.tooltip.borrow_mut().take();
+        self.input_ui.tooltip.borrow_mut().take();
     }
 
     fn set_window_visible(&self, visible: bool) {
         if !visible {
             self.dismiss_native_tooltip();
         }
-        self.window_visible.set(visible);
-        self.window.set_visible(visible);
+        self.geometry.window_visible.set(visible);
+        self.runtime.window.set_visible(visible);
         if visible {
-            self.window.focus_window();
+            self.runtime.window.focus_window();
         }
     }
 
     fn deliver_notification(&self, title: &str, body: &str) {
-        if !self.capabilities.allow_notifications {
+        if !self.security.capabilities.allow_notifications {
             return;
         }
-        if self.non_interactive {
+        if self.runtime.non_interactive {
             eprintln!("[notification] {title}: {body}");
             return;
         }
         let shown = self
+            .platform
             .tray
             .as_ref()
             .is_some_and(|tray| tray.show_notification(title, body));
@@ -1374,10 +1507,11 @@ impl Delegate {
         if !suggested.to_ascii_lowercase().ends_with(ext) {
             suggested.push_str(ext);
         }
-        if self.non_interactive {
+        if self.runtime.non_interactive {
             if let Some(cid) = call_id {
-                let _ = self.waker.0.send_event(HostEvent::AsyncIpcReply {
-                    target_window: self.window.id(),
+                // Event loop may already be shutting down during dry-run tests.
+                let _ = self.runtime.waker.0.send_event(HostEvent::AsyncIpcReply {
+                    target_window: self.runtime.window.id(),
                     call_id: cid,
                     ok: true,
                     payload: "dry-run".to_owned(),
@@ -1387,7 +1521,7 @@ impl Delegate {
             return Ok("dry-run".to_owned());
         }
         queue_request(
-            &self.pending_captures,
+            &self.ipc.pending_captures,
             MAX_PENDING_CAPTURES,
             PendingCapture {
                 format,
@@ -1395,7 +1529,7 @@ impl Delegate {
                 call_id,
             },
         )?;
-        self.waker.wake();
+        self.runtime.waker.wake();
         Ok("queued".to_owned())
     }
 
@@ -1414,280 +1548,383 @@ impl Delegate {
         call_id: Option<AsyncCallId>,
         webview: &WebView,
     ) -> Result<String, String> {
-        self.capabilities
+        self.security
+            .capabilities
             .check_window_command_name(command.as_str())?;
-        let hwnd = hwnd_of(&self.window);
+        let hwnd = hwnd_of(&self.runtime.window);
         match command {
             WindowCommand::WindowMessageConnect
             | WindowCommand::WindowMessagePeers
             | WindowCommand::WindowMessageSend => {
-                return self.handle_window_message(command, payload, webview);
+                self.handle_window_message(command, payload, webview)
             }
+            WindowCommand::Drag
+            | WindowCommand::DragResize
+            | WindowCommand::Minimize
+            | WindowCommand::ToggleMaximize
+            | WindowCommand::IsMaximized
+            | WindowCommand::SetTitle
+            | WindowCommand::SetFullscreen
+            | WindowCommand::IsFullscreen
+            | WindowCommand::SetAlwaysOnTop
+            | WindowCommand::Focus
+            | WindowCommand::RequestUserAttention
+            | WindowCommand::GetBounds
+            | WindowCommand::SetSize
+            | WindowCommand::ShowChips
+            | WindowCommand::ShowFlyout
+            | WindowCommand::Hide
+            | WindowCommand::Show
+            | WindowCommand::Close
+            | WindowCommand::Reload
+            | WindowCommand::HardReload
+            | WindowCommand::SetOpacity
+            | WindowCommand::SetClickThrough => {
+                self.handle_window_chrome_command(command, payload, hwnd, webview)
+            }
+            WindowCommand::GoBack
+            | WindowCommand::GoForward
+            | WindowCommand::CanGoBack
+            | WindowCommand::CanGoForward
+            | WindowCommand::ZoomIn
+            | WindowCommand::ZoomOut
+            | WindowCommand::ZoomReset
+            | WindowCommand::OpenExternal => {
+                self.handle_navigation_command(command, payload, webview)
+            }
+            WindowCommand::CapturePng | WindowCommand::ExportPdf | WindowCommand::ExportHtml => {
+                self.handle_capture_export_command(command, payload, call_id, hwnd)
+            }
+            WindowCommand::SaveDownload
+            | WindowCommand::DialogSaveFile
+            | WindowCommand::ShowNativeMenu
+            | WindowCommand::DialogOpenFile
+            | WindowCommand::DialogSelectFolder
+            | WindowCommand::FileReadText
+            | WindowCommand::FileCopyTo
+            | WindowCommand::FileReadBase64
+            | WindowCommand::DirectoryWatchStart
+            | WindowCommand::DirectoryWatchPoll
+            | WindowCommand::DirectoryWatchStop => {
+                self.handle_dialog_and_files_command(command, payload, hwnd)
+            }
+            WindowCommand::SafeStorageEncrypt
+            | WindowCommand::SafeStorageDecrypt
+            | WindowCommand::Notify
+            | WindowCommand::GetTheme
+            | WindowCommand::GetPlatform
+            | WindowCommand::AutostartGet
+            | WindowCommand::AutostartSet
+            | WindowCommand::ProtocolClientSet
+            | WindowCommand::ProtocolClientRemove => {
+                self.handle_platform_bridge_command(command, payload)
+            }
+            WindowCommand::ClipboardReadText
+            | WindowCommand::ClipboardWriteText
+            | WindowCommand::ClipboardReadHtml
+            | WindowCommand::ClipboardWriteHtml
+            | WindowCommand::ClipboardReadImage
+            | WindowCommand::ClipboardWriteImage
+            | WindowCommand::ClipboardClear => {
+                self.handle_clipboard_command(command, payload, hwnd)
+            }
+            WindowCommand::SessionListSiteData
+            | WindowCommand::SessionClearSiteData
+            | WindowCommand::SessionClearCookies
+            | WindowCommand::SessionClearCache
+            | WindowCommand::OpenChildWindow => {
+                self.handle_session_and_child_command(command, payload, call_id)
+            }
+        }
+    }
+
+    fn handle_window_chrome_command(
+        &self,
+        command: WindowCommand,
+        payload: &str,
+        hwnd: isize,
+        webview: &WebView,
+    ) -> Result<String, String> {
+        match command {
             WindowCommand::Drag => {
                 // `drag_window` is only reliable while the primary button
                 // press that asked for the drag is still held.
-                if !self.primary_down.get() {
+                if !self.input_ui.primary_down.get() {
                     return Err(
-                        "dn-window:drag はマウスボタンを押したまま呼ぶ必要があります".to_owned(),
-                    );
-                }
-                self.window
-                    .drag_window()
-                    .map_err(|err| format!("ウィンドウのドラッグ開始に失敗: {err:?}"))?;
-                // On Windows the OS modal move loop consumes the matching
-                // mouse-up, so clear the button state immediately once the
-                // drag starts.
-                self.primary_down.set(false);
-            }
-            WindowCommand::DragResize => {
-                if !self.primary_down.get() {
-                    return Err(
-                        "dn-window:drag-resize はマウスボタンを押したまま呼ぶ必要があります"
+                        "dn-window:drag must be called while holding the primary mouse button"
                             .to_owned(),
                     );
                 }
-                let dir = match payload.trim().to_ascii_lowercase().as_str() {
-                    "n" | "north" => ResizeDirection::North,
-                    "s" | "south" => ResizeDirection::South,
-                    "e" | "east" => ResizeDirection::East,
-                    "w" | "west" => ResizeDirection::West,
-                    "ne" | "northeast" => ResizeDirection::NorthEast,
-                    "nw" | "northwest" => ResizeDirection::NorthWest,
-                    "se" | "southeast" => ResizeDirection::SouthEast,
-                    "sw" | "southwest" => ResizeDirection::SouthWest,
-                    other => return Err(format!("不正なリサイズ方向です: {other}")),
+                self.runtime
+                    .window
+                    .drag_window()
+                    .map_err(|err| format!("Failed to start window drag: {err:?}"))?;
+                // On Windows the OS modal move loop consumes the matching
+                // mouse-up, so clear the button state immediately once the
+                // drag starts.
+                self.input_ui.primary_down.set(false);
+                Ok(String::new())
+            }
+            WindowCommand::DragResize => {
+                if !self.input_ui.primary_down.get() {
+                    return Err(
+                        "dn-window:drag-resize must be called while holding the primary mouse button"
+                            .to_owned(),
+                    );
+                }
+                let dir = match parse_resize_edge(payload)? {
+                    ResizeEdge::North => ResizeDirection::North,
+                    ResizeEdge::South => ResizeDirection::South,
+                    ResizeEdge::East => ResizeDirection::East,
+                    ResizeEdge::West => ResizeDirection::West,
+                    ResizeEdge::NorthEast => ResizeDirection::NorthEast,
+                    ResizeEdge::NorthWest => ResizeDirection::NorthWest,
+                    ResizeEdge::SouthEast => ResizeDirection::SouthEast,
+                    ResizeEdge::SouthWest => ResizeDirection::SouthWest,
                 };
-                self.window
+                self.runtime
+                    .window
                     .drag_resize_window(dir)
-                    .map_err(|err| format!("ウィンドウのリサイズ開始に失敗: {err:?}"))?;
-                self.primary_down.set(false);
+                    .map_err(|err| format!("Failed to start window resize: {err:?}"))?;
+                self.input_ui.primary_down.set(false);
+                Ok(String::new())
             }
             WindowCommand::Minimize => {
-                self.window.set_minimized(true);
+                self.runtime.window.set_minimized(true);
+                Ok(String::new())
             }
             WindowCommand::ToggleMaximize => {
-                let next = !self.window.is_maximized();
-                self.window.set_maximized(next);
-                return Ok(if next { "true" } else { "false" }.to_owned());
+                let next = !self.runtime.window.is_maximized();
+                self.runtime.window.set_maximized(next);
+                Ok(if next { "true" } else { "false" }.to_owned())
             }
-            WindowCommand::IsMaximized => {
-                return Ok(if self.window.is_maximized() {
-                    "true"
-                } else {
-                    "false"
-                }
-                .to_owned());
+            WindowCommand::IsMaximized => Ok(if self.runtime.window.is_maximized() {
+                "true"
+            } else {
+                "false"
             }
+            .to_owned()),
             WindowCommand::SetTitle => {
                 let title = if payload.trim().is_empty() {
-                    self.explicit_title.replace(None);
-                    self.default_title.clone()
+                    self.geometry.explicit_title.replace(None);
+                    self.geometry.default_title.clone()
                 } else {
-                    let title = bridge::sanitize_window_title(payload, &self.default_title);
-                    self.explicit_title.replace(Some(title.clone()));
+                    let title =
+                        bridge::sanitize_window_title(payload, &self.geometry.default_title);
+                    self.geometry.explicit_title.replace(Some(title.clone()));
                     title
                 };
-                self.window.set_title(&title);
-                return Ok(title);
+                self.runtime.window.set_title(&title);
+                Ok(title)
             }
             WindowCommand::SetFullscreen => {
-                let enabled = match payload.trim() {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    _ => return Err(format!("invalid boolean value: {payload}")),
-                };
-                if !self.non_interactive {
+                let enabled = parse_bridge_bool(payload)?;
+                if !self.runtime.non_interactive {
                     self.set_fullscreen(webview, enabled);
                 }
-                return Ok(enabled.to_string());
+                Ok(enabled.to_string())
             }
             WindowCommand::IsFullscreen => {
-                return Ok(self.window.fullscreen().is_some().to_string());
+                Ok(self.runtime.window.fullscreen().is_some().to_string())
             }
             WindowCommand::SetAlwaysOnTop => {
-                let enabled = match payload.trim() {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    _ => return Err(format!("invalid boolean value: {payload}")),
-                };
-                if self.non_interactive {
+                let enabled = parse_bridge_bool(payload)?;
+                if self.runtime.non_interactive {
                     return Ok(enabled.to_string());
                 }
-                self.window.set_window_level(if enabled {
+                self.runtime.window.set_window_level(if enabled {
                     WindowLevel::AlwaysOnTop
                 } else {
                     WindowLevel::Normal
                 });
-                return Ok(enabled.to_string());
+                Ok(enabled.to_string())
             }
             WindowCommand::Focus => {
-                if self.non_interactive {
-                    return Ok("ok".to_owned());
+                if !self.runtime.non_interactive {
+                    self.runtime.window.focus_window();
                 }
-                self.window.focus_window();
-                return Ok("ok".to_owned());
+                Ok("ok".to_owned())
             }
             WindowCommand::RequestUserAttention => {
-                let kind = match payload.trim() {
-                    "critical" => Some(UserAttentionType::Critical),
-                    "informational" => Some(UserAttentionType::Informational),
-                    "" | "none" => None,
-                    _ => return Err(format!("invalid user attention level: {payload}")),
+                let kind = match parse_attention_level(payload)? {
+                    AttentionLevel::Critical => Some(UserAttentionType::Critical),
+                    AttentionLevel::Informational => Some(UserAttentionType::Informational),
+                    AttentionLevel::None => None,
                 };
-                if self.non_interactive {
+                if self.runtime.non_interactive {
                     return Ok("dry-run".to_owned());
                 }
-                self.window.request_user_attention(kind);
-                return Ok("ok".to_owned());
+                self.runtime.window.request_user_attention(kind);
+                Ok("ok".to_owned())
             }
             WindowCommand::GetBounds => {
-                let scale = self.window.scale_factor();
-                let (x, y) = self.window.outer_position().map_or_else(
+                let scale = self.runtime.window.scale_factor();
+                let (x, y) = self.runtime.window.outer_position().map_or_else(
                     |_| ("null".to_owned(), "null".to_owned()),
                     |position| {
                         let pos = position.to_logical::<i32>(scale);
                         (pos.x.to_string(), pos.y.to_string())
                     },
                 );
-                let size = self.window.inner_size().to_logical::<u32>(scale);
-                let maximized = self.window.is_maximized();
-                let fullscreen = self.window.fullscreen().is_some();
-                return Ok(format!(
+                let size = self.runtime.window.inner_size().to_logical::<u32>(scale);
+                let maximized = self.runtime.window.is_maximized();
+                let fullscreen = self.runtime.window.fullscreen().is_some();
+                Ok(format!(
                     "{{\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"maximized\":{},\"fullscreen\":{},\"scaleFactor\":{:.4}}}",
                     x, y, size.width, size.height, maximized, fullscreen, scale,
-                ));
+                ))
             }
             WindowCommand::SetSize => {
-                let dimension = |key| {
-                    crate::json::json_get_strict_u32(payload, key)
-                        .filter(|&value| value > 0)
-                        .ok_or_else(|| format!("{key} must be a positive integer"))
-                };
-                let size = window_state::clamp_size(
-                    window_state::LogicalSize::new(dimension("width")?, dimension("height")?),
-                    self.min_size,
-                    self.max_size,
-                );
-                if !self.non_interactive
+                let min = (self.geometry.min_size.width, self.geometry.min_size.height);
+                let max = (self.geometry.max_size.width, self.geometry.max_size.height);
+                let (width, height) = parse_size_request(payload, min, max)?;
+                if !self.runtime.non_interactive
                     && let Some(applied) = self
+                        .runtime
                         .window
-                        .request_inner_size(LogicalSize::new(size.width, size.height))
+                        .request_inner_size(LogicalSize::new(width, height))
                 {
-                    self.last_inner_size.set(applied);
+                    self.geometry.last_inner_size.set(applied);
                     webview.resize(applied);
-                    let actual = applied.to_logical::<u32>(self.window.scale_factor());
+                    let actual = applied.to_logical::<u32>(self.runtime.window.scale_factor());
                     return Ok(format!("{}x{}", actual.width, actual.height));
                 }
-                return Ok(format!("{}x{}", size.width, size.height));
+                Ok(format!("{width}x{height}"))
             }
-            WindowCommand::GoBack => {
-                if webview.can_go_back() {
-                    let _ = webview.go_back(1);
-                    return Ok("true".to_owned());
-                }
-                return Ok("false".to_owned());
+            WindowCommand::ShowChips => {
+                self.apply_presentation(webview, Presentation::Chips)?;
+                Ok(String::new())
             }
-            WindowCommand::GoForward => {
-                if webview.can_go_forward() {
-                    let _ = webview.go_forward(1);
-                    return Ok("true".to_owned());
-                }
-                return Ok("false".to_owned());
-            }
-            WindowCommand::CanGoBack => {
-                return Ok(if webview.can_go_back() {
-                    "true"
-                } else {
-                    "false"
-                }
-                .to_owned());
-            }
-            WindowCommand::CanGoForward => {
-                return Ok(if webview.can_go_forward() {
-                    "true"
-                } else {
-                    "false"
-                }
-                .to_owned());
-            }
-            WindowCommand::ShowChips => self.apply_presentation(webview, Presentation::Chips)?,
             WindowCommand::ShowFlyout => {
                 self.apply_presentation(webview, Presentation::Flyout)?;
+                Ok(String::new())
             }
             WindowCommand::Hide => {
-                if !self.tray_active {
+                if !self.platform.tray_active {
                     return Err(
-                        "トレイが無効なためウィンドウを非表示にできません（--tray を指定してください）"
-                            .to_owned(),
+                        "Cannot hide window when system tray is disabled (pass --tray)".to_owned(),
                     );
                 }
                 self.set_window_visible(false);
+                Ok(String::new())
             }
-            WindowCommand::Show => self.set_window_visible(true),
+            WindowCommand::Show => {
+                self.set_window_visible(true);
+                Ok(String::new())
+            }
             WindowCommand::Close => {
-                self.exit_requested.set(true);
-                self.waker.wake();
+                self.lifecycle.exit_requested.set(true);
+                self.runtime.waker.wake();
+                Ok(String::new())
             }
             WindowCommand::Reload => {
-                self.reload_requested.set(true);
-                self.waker.wake();
+                self.lifecycle.reload_requested.set(true);
+                self.runtime.waker.wake();
+                Ok(String::new())
             }
             WindowCommand::HardReload => {
-                self.hard_reload_requested.set(true);
-                self.waker.wake();
-            }
-            WindowCommand::ZoomIn => {
-                let next = window_state::step_zoom(webview.page_zoom(), 1);
-                webview.set_page_zoom(next);
-                return Ok(format!("{next:.1}"));
-            }
-            WindowCommand::ZoomOut => {
-                let next = window_state::step_zoom(webview.page_zoom(), -1);
-                webview.set_page_zoom(next);
-                return Ok(format!("{next:.1}"));
-            }
-            WindowCommand::ZoomReset => {
-                webview.set_page_zoom(1.0);
-                return Ok("1.0".to_owned());
-            }
-            WindowCommand::OpenExternal => {
-                if !bridge::allows_external_url(payload) {
-                    return Err(format!("許可されていない外部 URL です: {payload}"));
-                }
-                if self.non_interactive {
-                    return Ok("dry-run".to_owned());
-                }
-                embedder_ui::open_external_url(payload)?;
+                self.lifecycle.hard_reload_requested.set(true);
+                self.runtime.waker.wake();
+                Ok(String::new())
             }
             WindowCommand::SetOpacity => {
                 let value: f64 = payload
                     .trim()
                     .parse()
-                    .map_err(|_| format!("不透明度の数値解析に失敗しました: {payload}"))?;
-                if self.non_interactive {
+                    .map_err(|_| format!("Invalid opacity value: {payload}"))?;
+                if self.runtime.non_interactive {
                     let alpha = platform_services::opacity_to_alpha(value)
-                        .ok_or_else(|| "不正な不透明度です".to_owned())?;
+                        .ok_or_else(|| "Invalid opacity value".to_owned())?;
                     return Ok(format!("{:.2}", f64::from(alpha) / 255.0));
                 }
                 platform_services::set_window_opacity(hwnd, value)?;
+                Ok(String::new())
             }
             WindowCommand::SetClickThrough => {
-                let enabled = match payload.trim() {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    _ => return Err(format!("不正な真偽値です: {payload}")),
-                };
-                if self.non_interactive {
+                let enabled = parse_bridge_bool(payload)?;
+                if self.runtime.non_interactive {
                     return Ok(enabled.to_string());
                 }
                 platform_services::set_window_click_through(hwnd, enabled)?;
+                Ok(String::new())
             }
-            WindowCommand::CapturePng => {
-                return self.queue_capture(CaptureFormat::Png, payload, call_id);
+            _ => unreachable!("routed non-chrome command to chrome handler"),
+        }
+    }
+
+    fn handle_navigation_command(
+        &self,
+        command: WindowCommand,
+        payload: &str,
+        webview: &WebView,
+    ) -> Result<String, String> {
+        match command {
+            WindowCommand::GoBack => {
+                if webview.can_go_back() {
+                    // Returns Servo TraversalId; history navigation applies asynchronously.
+                    let _ = webview.go_back(1);
+                    return Ok("true".to_owned());
+                }
+                Ok("false".to_owned())
             }
-            WindowCommand::ExportPdf => {
-                return self.queue_capture(CaptureFormat::Pdf, payload, call_id);
+            WindowCommand::GoForward => {
+                if webview.can_go_forward() {
+                    // Returns Servo TraversalId; history navigation applies asynchronously.
+                    let _ = webview.go_forward(1);
+                    return Ok("true".to_owned());
+                }
+                Ok("false".to_owned())
             }
+            WindowCommand::CanGoBack => Ok(if webview.can_go_back() {
+                "true"
+            } else {
+                "false"
+            }
+            .to_owned()),
+            WindowCommand::CanGoForward => Ok(if webview.can_go_forward() {
+                "true"
+            } else {
+                "false"
+            }
+            .to_owned()),
+            WindowCommand::ZoomIn => {
+                let next = window_state::step_zoom(webview.page_zoom(), 1);
+                webview.set_page_zoom(next);
+                Ok(format!("{next:.1}"))
+            }
+            WindowCommand::ZoomOut => {
+                let next = window_state::step_zoom(webview.page_zoom(), -1);
+                webview.set_page_zoom(next);
+                Ok(format!("{next:.1}"))
+            }
+            WindowCommand::ZoomReset => {
+                webview.set_page_zoom(1.0);
+                Ok("1.0".to_owned())
+            }
+            WindowCommand::OpenExternal => {
+                if !bridge::allows_external_url(payload) {
+                    return Err(format!("Blocked external URL: {payload}"));
+                }
+                if self.runtime.non_interactive {
+                    return Ok("dry-run".to_owned());
+                }
+                embedder_ui::open_external_url(payload)?;
+                Ok(String::new())
+            }
+            _ => unreachable!("routed non-navigation command to navigation handler"),
+        }
+    }
+
+    fn handle_capture_export_command(
+        &self,
+        command: WindowCommand,
+        payload: &str,
+        call_id: Option<AsyncCallId>,
+        hwnd: isize,
+    ) -> Result<String, String> {
+        match command {
+            WindowCommand::CapturePng => self.queue_capture(CaptureFormat::Png, payload, call_id),
+            WindowCommand::ExportPdf => self.queue_capture(CaptureFormat::Pdf, payload, call_id),
             WindowCommand::ExportHtml => {
                 let raw_name = crate::json::json_get_string(payload, "name")
                     .unwrap_or_else(|| "export.html".to_owned());
@@ -1697,29 +1934,40 @@ impl Delegate {
                     suggested.push_str(".html");
                 }
                 let text = crate::json::json_get_string(payload, "text")
-                    .ok_or_else(|| "エクスポートする HTML (text) が不足しています".to_owned())?;
+                    .ok_or_else(|| "Missing HTML (text) to export".to_owned())?;
                 if text.len() > MAX_CAPABILITY_FILE_BYTES {
-                    return Err("HTML データサイズが上限を超えています".to_owned());
+                    return Err("HTML payload exceeds size limit".to_owned());
                 }
-                if self.non_interactive {
+                if self.runtime.non_interactive {
                     return Ok("dry-run".to_owned());
                 }
                 let Some(dest) = embedder_ui::show_save_file_dialog(
                     hwnd,
                     &suggested,
                     &["html".to_owned()],
-                    self.non_interactive,
+                    self.runtime.non_interactive,
                 ) else {
                     return Err("cancelled".to_owned());
                 };
                 std::fs::write(&dest, text.as_bytes())
-                    .map_err(|err| format!("HTML 保存に失敗しました: {err}"))?;
+                    .map_err(|err| format!("Failed to save HTML: {err}"))?;
                 let saved_name = dest
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or(suggested);
-                return Ok(saved_name);
+                Ok(saved_name)
             }
+            _ => unreachable!("routed non-capture command to capture/export handler"),
+        }
+    }
+
+    fn handle_dialog_and_files_command(
+        &self,
+        command: WindowCommand,
+        payload: &str,
+        hwnd: isize,
+    ) -> Result<String, String> {
+        match command {
             WindowCommand::SaveDownload | WindowCommand::DialogSaveFile => {
                 let raw_name = crate::json::json_get_string(payload, "name")
                     .unwrap_or_else(|| "download.bin".to_owned());
@@ -1736,35 +1984,35 @@ impl Delegate {
                     platform_services::base64_decode(&b64, MAX_CAPABILITY_FILE_BYTES)?
                 } else if let Some(text) = crate::json::json_get_string(payload, "text") {
                     if text.len() > MAX_CAPABILITY_FILE_BYTES {
-                        return Err("保存データサイズが上限を超えています".to_owned());
+                        return Err("Save payload exceeds size limit".to_owned());
                     }
                     text.into_bytes()
                 } else {
-                    return Err("保存データ (text または dataBase64) が不足しています".to_owned());
+                    return Err("Missing payload (text or dataBase64)".to_owned());
                 };
-                if self.non_interactive {
+                if self.runtime.non_interactive {
                     return Ok("dry-run".to_owned());
                 }
                 let Some(dest) = embedder_ui::show_save_file_dialog(
                     hwnd,
                     &suggested,
                     &extensions,
-                    self.non_interactive,
+                    self.runtime.non_interactive,
                 ) else {
                     return Err("cancelled".to_owned());
                 };
                 std::fs::write(&dest, &bytes)
-                    .map_err(|err| format!("ファイル保存に失敗しました: {err}"))?;
+                    .map_err(|err| format!("Failed to save file: {err}"))?;
                 let saved_name = dest
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or(suggested);
-                return Ok(saved_name);
+                Ok(saved_name)
             }
             WindowCommand::ShowNativeMenu => {
                 let menu = crate::native_menu::Request::parse(payload)?;
-                let scale = self.window.scale_factor();
-                let size = self.window.inner_size();
+                let scale = self.runtime.window.scale_factor();
+                let size = self.runtime.window.inner_size();
                 let (x, y) = menu
                     .client_anchor(scale, (size.width, size.height))
                     .ok_or_else(|| "native menu anchor is outside the client area".to_owned())?;
@@ -1773,23 +2021,23 @@ impl Delegate {
                     x,
                     y,
                     &menu.entries,
-                    self.non_interactive,
+                    self.runtime.non_interactive,
                 )?;
-                return Ok(selected
+                Ok(selected
                     .as_deref()
                     .map(crate::json::json_string)
-                    .unwrap_or_else(|| "null".to_owned()));
+                    .unwrap_or_else(|| "null".to_owned()))
             }
             WindowCommand::DialogOpenFile => {
                 let extensions =
                     crate::json::json_get_string_array(payload, "extensions").unwrap_or_default();
                 let multiple = crate::json::json_get_bool(payload, "multiple").unwrap_or(false);
-                let document = self.document.lease();
+                let document = self.security.document.lease();
                 let Some(paths) = embedder_ui::show_open_file_dialog(
                     hwnd,
                     &extensions,
                     multiple,
-                    self.non_interactive,
+                    self.runtime.non_interactive,
                 )?
                 else {
                     return Err("cancelled".to_owned());
@@ -1803,123 +2051,201 @@ impl Delegate {
                 if !document.is_current() {
                     return Err("cancelled".to_owned());
                 }
-                return Ok(self.files.borrow_mut().register_batch_json(&paths));
+                Ok(self.security.files.borrow_mut().register_batch_json(&paths))
             }
             WindowCommand::DialogSelectFolder => {
                 let title = if payload.trim().is_empty() {
-                    "ダウンロード先フォルダを選択"
+                    "Select destination folder"
                 } else {
                     payload.trim()
                 };
-                let Some(folder) =
-                    embedder_ui::show_select_folder_dialog(hwnd, title, self.non_interactive)
-                else {
+                let Some(folder) = embedder_ui::show_select_folder_dialog(
+                    hwnd,
+                    title,
+                    self.runtime.non_interactive,
+                ) else {
                     return Err("cancelled".to_owned());
                 };
-                return Ok(folder.to_string_lossy().into_owned());
+                Ok(folder.to_string_lossy().into_owned())
             }
-            WindowCommand::FileReadText => {
-                return self.files.borrow().read_text(payload);
-            }
-            WindowCommand::FileCopyTo => {
-                return Err("Use files.copyToAsync for native copies.".to_owned());
-            }
-            WindowCommand::FileReadBase64 => {
-                return self.files.borrow().read_base64(payload);
-            }
+            WindowCommand::FileReadText => self.security.files.borrow().read_text(payload),
+            WindowCommand::FileCopyTo => Err("Use files.copyToAsync for native copies.".to_owned()),
+            WindowCommand::FileReadBase64 => self.security.files.borrow().read_base64(payload),
             WindowCommand::DirectoryWatchStart => {
-                self.directory_watches.borrow().check_start()?;
+                self.security.directory_watches.borrow().check_start()?;
                 if !payload.is_empty() {
                     return Err("directory watch paths must come from the picker".to_owned());
                 }
-                let document = self.document.lease();
+                let document = self.security.document.lease();
                 let folder = embedder_ui::show_select_folder_dialog(
                     hwnd,
-                    "監視するローカルフォルダを選択",
-                    self.non_interactive,
+                    "Select local folder to watch",
+                    self.runtime.non_interactive,
                 )
                 .ok_or_else(|| "cancelled".to_owned())?;
                 let path = crate::json::json_string(&folder.to_string_lossy());
-                let mut watches = self.directory_watches.borrow_mut();
+                let mut watches = self.security.directory_watches.borrow_mut();
                 if !document.is_current() {
                     return Err("directory watch request expired".to_owned());
                 }
                 let id = watches.start(folder)?;
-                return Ok(format!(r#"{{"id":"{id}","path":{path}}}"#));
+                Ok(format!(r#"{{"id":"{id}","path":{path}}}"#))
             }
             WindowCommand::DirectoryWatchPoll => {
-                return self.directory_watches.borrow_mut().poll(payload);
+                self.security.directory_watches.borrow_mut().poll(payload)
             }
             WindowCommand::DirectoryWatchStop => {
-                return self.directory_watches.borrow_mut().stop(payload);
+                self.security.directory_watches.borrow_mut().stop(payload)
             }
+            _ => unreachable!("routed non-file command to file/dialog handler"),
+        }
+    }
+
+    fn handle_platform_bridge_command(
+        &self,
+        command: WindowCommand,
+        payload: &str,
+    ) -> Result<String, String> {
+        match command {
             WindowCommand::SafeStorageEncrypt => {
                 if payload.len() > MAX_CAPABILITY_FILE_BYTES {
-                    return Err("暗号化データが大きすぎます".to_owned());
+                    return Err("Encrypted payload is too large".to_owned());
                 }
                 let encrypted = platform_services::dpapi_encrypt(payload.as_bytes())?;
-                return Ok(platform_services::base64_encode(&encrypted));
+                Ok(platform_services::base64_encode(&encrypted))
             }
             WindowCommand::SafeStorageDecrypt => {
                 let ciphertext =
                     platform_services::base64_decode(payload, MAX_CAPABILITY_FILE_BYTES)?;
                 let plain = platform_services::dpapi_decrypt(&ciphertext)?;
-                return String::from_utf8(plain)
-                    .map_err(|_| "復号データが UTF-8 ではありません".to_owned());
+                String::from_utf8(plain)
+                    .map_err(|_| "Decrypted payload is not valid UTF-8".to_owned())
             }
             WindowCommand::Notify => {
                 let title = crate::json::json_get_string(payload, "title")
-                    .unwrap_or_else(|| self.default_title.clone());
+                    .unwrap_or_else(|| self.geometry.default_title.clone());
                 let body = crate::json::json_get_string(payload, "body").unwrap_or_default();
                 self.deliver_notification(&title, &body);
+                Ok(String::new())
             }
-            WindowCommand::GetTheme => {
-                return Ok(if self.dark_theme.get() {
-                    "dark".to_owned()
+            WindowCommand::GetTheme => Ok(if self.platform.dark_theme.get() {
+                "dark".to_owned()
+            } else {
+                "light".to_owned()
+            }),
+            WindowCommand::GetPlatform => Ok(crate::platform::platform_capabilities().to_json()),
+            WindowCommand::AutostartGet => {
+                if self.runtime.non_interactive {
+                    return Ok("false".to_owned());
+                }
+                let enabled =
+                    platform_services::autostart_is_enabled(&self.platform.autostart_app_name)?;
+                Ok(if enabled {
+                    "true".to_owned()
                 } else {
-                    "light".to_owned()
-                });
+                    "false".to_owned()
+                })
             }
-            WindowCommand::GetPlatform => {
-                return Ok(crate::platform::platform_capabilities().to_json());
+            WindowCommand::AutostartSet => {
+                let enabled = parse_bridge_bool(payload)?;
+                if self.runtime.non_interactive {
+                    return Ok(enabled.to_string());
+                }
+                let exe = std::env::current_exe()
+                    .map_err(|err| format!("Failed to locate executable path: {err}"))?;
+                let arg_refs: Vec<&str> = self
+                    .platform
+                    .autostart_args
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                platform_services::autostart_set_enabled_for_exe(
+                    &self.platform.autostart_app_name,
+                    enabled,
+                    &exe,
+                    &arg_refs,
+                )?;
+                Ok(enabled.to_string())
             }
+            WindowCommand::ProtocolClientSet => {
+                let scheme = platform_services::validate_custom_uri_scheme(payload)?;
+                if self.runtime.non_interactive {
+                    return Ok(scheme);
+                }
+                let exe = std::env::current_exe()
+                    .map_err(|err| format!("Failed to locate executable path: {err}"))?;
+                let arg_refs: Vec<&str> = self
+                    .platform
+                    .autostart_args
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                platform_services::register_uri_scheme_for_exe(
+                    &scheme,
+                    &self.platform.autostart_app_name,
+                    &exe,
+                    &arg_refs,
+                )?;
+                Ok(scheme)
+            }
+            WindowCommand::ProtocolClientRemove => {
+                let scheme = platform_services::validate_custom_uri_scheme(payload)?;
+                if self.runtime.non_interactive {
+                    return Ok(scheme);
+                }
+                platform_services::unregister_uri_scheme(&scheme)?;
+                Ok(scheme)
+            }
+            _ => unreachable!("routed non-platform command to platform handler"),
+        }
+    }
+
+    fn handle_clipboard_command(
+        &self,
+        command: WindowCommand,
+        payload: &str,
+        hwnd: isize,
+    ) -> Result<String, String> {
+        match command {
             WindowCommand::ClipboardReadText => {
-                if self.non_interactive {
+                if self.runtime.non_interactive {
                     return Ok(String::new());
                 }
-                return platform_services::clipboard_read_text(hwnd);
+                platform_services::clipboard_read_text(hwnd)
             }
             WindowCommand::ClipboardWriteText => {
                 if payload.len() > platform_services::MAX_CLIPBOARD_BYTES {
-                    return Err("クリップボードテキストが大きすぎます".to_owned());
+                    return Err("Clipboard text is too large".to_owned());
                 }
-                if self.non_interactive {
+                if self.runtime.non_interactive {
                     return Ok("dry-run".to_owned());
                 }
                 platform_services::clipboard_write_text(hwnd, payload)?;
+                Ok(String::new())
             }
             WindowCommand::ClipboardReadHtml => {
-                if self.non_interactive {
+                if self.runtime.non_interactive {
                     return Ok(String::new());
                 }
-                return platform_services::clipboard_read_html(hwnd);
+                platform_services::clipboard_read_html(hwnd)
             }
             WindowCommand::ClipboardWriteHtml => {
                 if payload.len() > platform_services::MAX_CLIPBOARD_BYTES {
-                    return Err("クリップボード HTML が大きすぎます".to_owned());
+                    return Err("Clipboard HTML is too large".to_owned());
                 }
-                if self.non_interactive {
+                if self.runtime.non_interactive {
                     return Ok("dry-run".to_owned());
                 }
                 platform_services::clipboard_write_html(hwnd, payload)?;
+                Ok(String::new())
             }
             WindowCommand::ClipboardReadImage => {
-                if self.non_interactive {
+                if self.runtime.non_interactive {
                     return Ok(
                         "{\"width\":0,\"height\":0,\"pngBase64\":\"\",\"dataUrl\":\"\"}".to_owned(),
                     );
                 }
-                return platform_services::clipboard_read_image_json(hwnd);
+                platform_services::clipboard_read_image_json(hwnd)
             }
             WindowCommand::ClipboardWriteImage => {
                 if let Some(bmp_b64) = crate::json::json_get_string(payload, "bmpBase64")
@@ -1930,7 +2256,7 @@ impl Delegate {
                         platform_services::MAX_CLIPBOARD_BYTES,
                     )?;
                     let dib = platform_services::decode_bmp_to_dib(&bmp)?;
-                    if self.non_interactive {
+                    if self.runtime.non_interactive {
                         return Ok("dry-run".to_owned());
                     }
                     platform_services::clipboard_write_image_dib(hwnd, &dib)?;
@@ -1938,155 +2264,113 @@ impl Delegate {
                     && !rgba_b64.is_empty()
                 {
                     let width = crate::json::json_get_strict_u32(payload, "width")
-                        .ok_or_else(|| "画像幅 (width) が指定されていません".to_owned())?;
+                        .ok_or_else(|| "Missing image width".to_owned())?;
                     let height = crate::json::json_get_strict_u32(payload, "height")
-                        .ok_or_else(|| "画像高さ (height) が指定されていません".to_owned())?;
+                        .ok_or_else(|| "Missing image height".to_owned())?;
                     let rgba = platform_services::base64_decode(
                         &rgba_b64,
                         platform_services::MAX_CLIPBOARD_BYTES,
                     )?;
-                    if self.non_interactive {
+                    if self.runtime.non_interactive {
                         platform_services::rgba_to_dib(width, height, &rgba)?;
                         return Ok("dry-run".to_owned());
                     }
                     platform_services::clipboard_write_image_rgba(hwnd, width, height, &rgba)?;
                 } else {
-                    return Err(
-                        "画像データ (rgbaBase64 または bmpBase64) が不足しています".to_owned()
-                    );
+                    return Err("Missing image payload (rgbaBase64 or bmpBase64)".to_owned());
                 }
+                Ok(String::new())
             }
             WindowCommand::ClipboardClear => {
-                if self.non_interactive {
+                if self.runtime.non_interactive {
                     return Ok("dry-run".to_owned());
                 }
                 platform_services::clipboard_clear(hwnd)?;
+                Ok(String::new())
             }
-            WindowCommand::AutostartGet => {
-                if self.non_interactive {
-                    return Ok("false".to_owned());
-                }
-                let enabled = platform_services::autostart_is_enabled(self.autostart_app_name)?;
-                return Ok(if enabled {
-                    "true".to_owned()
-                } else {
-                    "false".to_owned()
-                });
-            }
-            WindowCommand::AutostartSet => {
-                let enabled = match payload.trim() {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    _ => return Err(format!("不正な真偽値です: {payload}")),
-                };
-                if self.non_interactive {
-                    return Ok(enabled.to_string());
-                }
-                let exe = std::env::current_exe()
-                    .map_err(|err| format!("実行ファイルパスの取得に失敗しました: {err}"))?;
-                platform_services::autostart_set_enabled_for_exe(
-                    self.autostart_app_name,
-                    enabled,
-                    &exe,
-                    &self.autostart_args,
-                )?;
-                return Ok(enabled.to_string());
-            }
-            WindowCommand::ProtocolClientSet => {
-                let scheme = platform_services::validate_custom_uri_scheme(payload)?;
-                if self.non_interactive {
-                    return Ok(scheme);
-                }
-                let exe = std::env::current_exe()
-                    .map_err(|err| format!("実行ファイルパスの取得に失敗しました: {err}"))?;
-                platform_services::register_uri_scheme_for_exe(
-                    &scheme,
-                    self.autostart_app_name,
-                    &exe,
-                    &self.autostart_args,
-                )?;
-                return Ok(scheme);
-            }
-            WindowCommand::ProtocolClientRemove => {
-                let scheme = platform_services::validate_custom_uri_scheme(payload)?;
-                if self.non_interactive {
-                    return Ok(scheme);
-                }
-                platform_services::unregister_uri_scheme(&scheme)?;
-                return Ok(scheme);
-            }
+            _ => unreachable!("routed non-clipboard command to clipboard handler"),
+        }
+    }
+
+    fn handle_session_and_child_command(
+        &self,
+        command: WindowCommand,
+        payload: &str,
+        call_id: Option<AsyncCallId>,
+    ) -> Result<String, String> {
+        match command {
             WindowCommand::SessionListSiteData => {
                 queue_request(
-                    &self.pending_session_ops,
+                    &self.ipc.pending_session_ops,
                     MAX_PENDING_IPC,
                     PendingSessionOp::ListSiteData { call_id },
                 )?;
-                self.waker.wake();
-                return Ok(self.cached_site_data_json.borrow().clone());
+                self.runtime.waker.wake();
+                Ok(self.ipc.cached_site_data_json.borrow().clone())
             }
             WindowCommand::SessionClearSiteData => {
                 queue_request(
-                    &self.pending_session_ops,
+                    &self.ipc.pending_session_ops,
                     MAX_PENDING_IPC,
                     PendingSessionOp::ClearSiteData { call_id },
                 )?;
-                self.waker.wake();
-                return Ok("queued".to_owned());
+                self.runtime.waker.wake();
+                Ok("queued".to_owned())
             }
             WindowCommand::SessionClearCookies => {
                 let session_only = payload.trim() == "session";
                 queue_request(
-                    &self.pending_session_ops,
+                    &self.ipc.pending_session_ops,
                     MAX_PENDING_IPC,
                     PendingSessionOp::ClearCookies {
                         session_only,
                         call_id,
                     },
                 )?;
-                self.waker.wake();
-                return Ok("queued".to_owned());
+                self.runtime.waker.wake();
+                Ok("queued".to_owned())
             }
             WindowCommand::SessionClearCache => {
                 queue_request(
-                    &self.pending_session_ops,
+                    &self.ipc.pending_session_ops,
                     MAX_PENDING_IPC,
                     PendingSessionOp::ClearCache { call_id },
                 )?;
-                self.waker.wake();
-                return Ok("queued".to_owned());
+                self.runtime.waker.wake();
+                Ok("queued".to_owned())
             }
             WindowCommand::OpenChildWindow => {
                 let url_str = crate::json::json_get_string(payload, "url")
                     .unwrap_or_else(|| "about:blank".to_owned());
                 if !bridge::allows_child_window_url(
                     &url_str,
-                    self.initial_url.as_str(),
-                    self.initial_file_dir.as_deref(),
-                    self.dev_origin.as_ref(),
+                    self.security.initial_url.as_str(),
+                    self.security.initial_file_dir.as_deref(),
+                    self.security.dev_origin.as_ref(),
                 ) {
-                    return Err(format!(
-                        "子ウィンドウで許可されていない URL です: {url_str}"
-                    ));
+                    return Err(format!("Blocked URL for child window: {url_str}"));
                 }
                 let url = Url::parse(&url_str)
-                    .map_err(|err| format!("子ウィンドウ URL の解析に失敗しました: {err}"))?;
+                    .map_err(|err| format!("Invalid child window URL: {err}"))?;
                 let title = crate::json::json_get_string(payload, "title")
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| self.default_title.clone());
+                    .unwrap_or_else(|| self.geometry.default_title.clone());
                 let raw_w = crate::json::json_get_u32(payload, "width").unwrap_or(800) as i32;
                 let raw_h = crate::json::json_get_u32(payload, "height").unwrap_or(600) as i32;
                 let (width, height) = window_state::clamp_window_request_size(raw_w, raw_h);
-                if self.non_interactive {
+                if self.runtime.non_interactive {
                     if call_id.is_some() {
-                        return Err("子ウィンドウは非対話モードでは作成できません".to_owned());
+                        return Err(
+                            "Child windows cannot be opened in non-interactive mode".to_owned()
+                        );
                     }
                     return Ok("dry-run".to_owned());
                 }
                 queue_request(
-                    &self.pending_child_windows,
+                    &self.ipc.pending_child_windows,
                     MAX_CHILD_WINDOWS,
                     PendingChildWindow::FromBridge {
-                        origin_window: self.window.id(),
+                        origin_window: self.runtime.window.id(),
                         url,
                         title,
                         width,
@@ -2094,11 +2378,11 @@ impl Delegate {
                         call_id,
                     },
                 )?;
-                self.waker.wake();
-                return Ok("queued".to_owned());
+                self.runtime.waker.wake();
+                Ok("queued".to_owned())
             }
+            _ => unreachable!("routed non-session/child command to session/child handler"),
         }
-        Ok(String::new())
     }
 
     fn handle_window_command_async(
@@ -2108,7 +2392,8 @@ impl Delegate {
         payload: &str,
         webview: &WebView,
     ) -> Result<String, String> {
-        self.capabilities
+        self.security
+            .capabilities
             .check_window_command_name(command.as_str())?;
         match command {
             WindowCommand::DirectoryWatchStart
@@ -2127,12 +2412,12 @@ impl Delegate {
             }
             WindowCommand::DialogSelectFolder => {
                 let title = if payload.trim().is_empty() {
-                    "ダウンロード先フォルダを選択".to_owned()
+                    "Select destination folder".to_owned()
                 } else {
                     payload.trim().to_owned()
                 };
-                let hwnd = hwnd_of(&self.window);
-                let non_interactive = self.non_interactive;
+                let hwnd = hwnd_of(&self.runtime.window);
+                let non_interactive = self.runtime.non_interactive;
                 self.spawn_async(call_id, move |_| {
                     embedder_ui::show_select_folder_dialog(hwnd, &title, non_interactive)
                         .map(|folder| folder.to_string_lossy().into_owned())
@@ -2145,7 +2430,7 @@ impl Delegate {
                 }
                 let token = crate::json::json_get_string(payload, "token")
                     .ok_or_else(|| "An authorized file token is required.".to_owned())?;
-                let source = self.files.borrow().resolve_path(&token)?;
+                let source = self.security.files.borrow().resolve_path(&token)?;
                 let name = crate::json::json_get_string(payload, "name")
                     .or_else(|| {
                         source
@@ -2154,8 +2439,8 @@ impl Delegate {
                     })
                     .unwrap_or_else(|| "download.bin".to_owned());
                 let suggested = platform_services::sanitize_suggested_filename(&name);
-                let hwnd = hwnd_of(&self.window);
-                let non_interactive = self.non_interactive;
+                let hwnd = hwnd_of(&self.runtime.window);
+                let non_interactive = self.runtime.non_interactive;
                 self.spawn_async(call_id, move |document| {
                     if !document.is_current() || non_interactive {
                         return Err("cancelled".to_owned());
@@ -2178,7 +2463,7 @@ impl Delegate {
             }
             WindowCommand::SafeStorageEncrypt => {
                 if payload.len() > MAX_CAPABILITY_FILE_BYTES {
-                    return Err("暗号化データが大きすぎます".to_owned());
+                    return Err("Encrypted payload is too large".to_owned());
                 }
                 let text = payload.to_owned();
                 self.spawn_async(call_id, move |_| {
@@ -2189,7 +2474,7 @@ impl Delegate {
             WindowCommand::SafeStorageDecrypt => {
                 let max_encoded_size = 4 * MAX_CAPABILITY_FILE_BYTES.div_ceil(3);
                 if payload.len() > max_encoded_size {
-                    return Err("暗号化データが大きすぎます".to_owned());
+                    return Err("Encrypted payload is too large".to_owned());
                 }
                 let encoded = payload.to_owned();
                 self.spawn_async(call_id, move |_| {
@@ -2197,7 +2482,7 @@ impl Delegate {
                         platform_services::base64_decode(&encoded, MAX_CAPABILITY_FILE_BYTES)?;
                     let plaintext = platform_services::dpapi_decrypt(&ciphertext)?;
                     String::from_utf8(plaintext)
-                        .map_err(|_| "復号データが UTF-8 ではありません".to_owned())
+                        .map_err(|_| "Decrypted payload is not valid UTF-8".to_owned())
                 })
             }
             WindowCommand::ShowNativeMenu => {
@@ -2239,31 +2524,34 @@ impl Delegate {
         webview: &WebView,
         presentation: Presentation,
     ) -> Result<(), String> {
-        if !self.presentations {
-            return Err("このアプリでは表示モード切替は無効です".to_owned());
+        if !self.platform.presentations {
+            return Err("Presentation switching is disabled for this application".to_owned());
         }
         // The pending position still belongs to the old presentation.
         self.flush_pending_move(true);
         let size = presentation.size();
-        if let Some(applied) = self.window.request_inner_size(LogicalSize::new(
+        if let Some(applied) = self.runtime.window.request_inner_size(LogicalSize::new(
             f64::from(size.width),
             f64::from(size.height),
         )) {
             // The size was applied synchronously; keep Servo in sync now
             // instead of waiting for a Resized event that may not come.
-            self.last_inner_size.set(applied);
+            self.geometry.last_inner_size.set(applied);
             webview.resize(applied);
         }
         let restore = self
+            .runtime
             .handler
             .borrow_mut()
             .on_presentation_changed(presentation);
         if let Some(position) = restore
-            && logical_rect_visible(&self.window, position, size)
+            && logical_rect_visible(&self.runtime.window, position, size)
         {
-            self.ignore_move_until
-                .set(Some(Instant::now() + PROGRAMMATIC_MOVE_GRACE));
-            self.window
+            self.geometry
+                .move_debounce
+                .suppress_for_grace(Instant::now());
+            self.runtime
+                .window
                 .set_outer_position(LogicalPosition::new(position.x, position.y));
         }
         let data = format!("\"{}\"", presentation.config_value());
@@ -2275,15 +2563,16 @@ impl Delegate {
 impl WebViewDelegate for Delegate {
     fn screen_geometry(&self, _: WebView) -> Option<ScreenGeometry> {
         let monitor_size = self
+            .runtime
             .window
             .current_monitor()
-            .or_else(|| self.window.primary_monitor())
+            .or_else(|| self.runtime.window.primary_monitor())
             .map(|monitor| {
                 let size = monitor.size();
                 (size.width, size.height)
             });
-        let outer_pos = self.window.outer_position().unwrap_or_default();
-        let outer_size = self.window.outer_size();
+        let outer_pos = self.runtime.window.outer_position().unwrap_or_default();
+        let outer_size = self.runtime.window.outer_size();
         let rects = window_state::compute_screen_geometry(
             monitor_size,
             (outer_pos.x, outer_pos.y),
@@ -2300,33 +2589,34 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_new_frame_ready(&self, _: WebView) {
-        self.window.request_redraw();
+        self.runtime.window.request_redraw();
     }
 
     fn notify_animating_changed(&self, _: WebView, animating: bool) {
-        self.animating.set(animating);
+        self.geometry.animating.set(animating);
     }
 
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
         match status {
             LoadStatus::Started | LoadStatus::Stopped => self.revoke_document_access(),
-            LoadStatus::Complete => self.waker.wake(),
+            LoadStatus::Complete => self.runtime.waker.wake(),
             LoadStatus::HeadParsed => {}
         }
     }
 
     fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
-        if self.explicit_title.borrow().is_none() {
+        if self.geometry.explicit_title.borrow().is_none() {
             let title = title
                 .as_deref()
-                .map(|title| bridge::sanitize_window_title(title, &self.default_title));
-            self.window
-                .set_title(title.as_deref().unwrap_or(&self.default_title));
+                .map(|title| bridge::sanitize_window_title(title, &self.geometry.default_title));
+            self.runtime
+                .window
+                .set_title(title.as_deref().unwrap_or(&self.geometry.default_title));
         }
     }
 
     fn notify_cursor_changed(&self, _: WebView, cursor: Cursor) {
-        input::set_cursor(&self.window, cursor);
+        input::set_cursor(&self.runtime.window, cursor);
     }
 
     fn notify_crashed(&self, webview: WebView, reason: String, backtrace: Option<String>) {
@@ -2337,39 +2627,39 @@ impl WebViewDelegate for Delegate {
         }
         let url_str = webview.url().map(|u| u.to_string()).unwrap_or_default();
         let report = platform_services::CrashReport::new(
-            &self.default_title,
+            &self.geometry.default_title,
             &url_str,
             "webview-crashed",
             &reason,
             backtrace,
         );
-        if let Ok(path) = platform_services::write_crash_report(&self.crash_dir, &report) {
+        if let Ok(path) = platform_services::write_crash_report(&self.runtime.crash_dir, &report) {
             eprintln!("[crash-report] wrote {}", path.display());
         }
     }
 
     fn notify_closed(&self, _: WebView) {
         self.revoke_document_access();
-        self.close_in_progress.set(false);
-        self.close_started_at.set(None);
-        self.should_exit.set(true);
-        self.waker.wake();
+        self.lifecycle.close_in_progress.set(false);
+        self.lifecycle.close_started_at.set(None);
+        self.lifecycle.should_exit.set(true);
+        self.runtime.waker.wake();
     }
 
     fn request_create_new(&self, _parent_webview: WebView, request: CreateNewWebViewRequest) {
-        if !self.capabilities.allow_child_windows {
+        if !self.security.capabilities.allow_child_windows {
             eprintln!("[security] child window creation denied by app capability policy");
             return;
         }
-        if self.non_interactive {
+        if self.runtime.non_interactive {
             return;
         }
         match queue_request(
-            &self.pending_child_windows,
+            &self.ipc.pending_child_windows,
             MAX_CHILD_WINDOWS,
             PendingChildWindow::FromServoRequest(request),
         ) {
-            Ok(()) => self.waker.wake(),
+            Ok(()) => self.runtime.waker.wake(),
             Err(err) => eprintln!("[child window] {err}"),
         }
     }
@@ -2380,9 +2670,9 @@ impl WebViewDelegate for Delegate {
     fn request_navigation(&self, _: WebView, request: NavigationRequest) {
         if bridge::allows_navigation_for_origin_with_fs(
             request.url.as_str(),
-            self.initial_url.as_str(),
-            self.initial_file_dir.as_deref(),
-            self.dev_origin.as_ref(),
+            self.security.initial_url.as_str(),
+            self.security.initial_file_dir.as_deref(),
+            self.security.dev_origin.as_ref(),
         ) {
             self.revoke_document_access();
             request.allow();
@@ -2402,20 +2692,28 @@ impl WebViewDelegate for Delegate {
     }
 
     fn request_move_to(&self, _: WebView, point: DeviceIntPoint) {
-        if !self.capabilities.allow_window_sizing {
+        if !self.security.capabilities.allow_window_sizing {
             return;
         }
-        let size = self.window.outer_size();
-        if physical_rect_visible(&self.window, point.x, point.y, size.width, size.height) {
-            self.ignore_move_until
-                .set(Some(Instant::now() + PROGRAMMATIC_MOVE_GRACE));
-            self.window
+        let size = self.runtime.window.outer_size();
+        if physical_rect_visible(
+            &self.runtime.window,
+            point.x,
+            point.y,
+            size.width,
+            size.height,
+        ) {
+            self.geometry
+                .move_debounce
+                .suppress_for_grace(Instant::now());
+            self.runtime
+                .window
                 .set_outer_position(PhysicalPosition::new(point.x, point.y));
         }
     }
 
     fn request_resize_to(&self, webview: WebView, requested_outer_size: DeviceIntSize) {
-        if !self.capabilities.allow_window_sizing {
+        if !self.security.capabilities.allow_window_sizing {
             return;
         }
         let (width, height) = window_state::clamp_window_request_size(
@@ -2423,10 +2721,11 @@ impl WebViewDelegate for Delegate {
             requested_outer_size.height,
         );
         if let Some(applied) = self
+            .runtime
             .window
             .request_inner_size(PhysicalSize::new(width, height))
         {
-            self.last_inner_size.set(applied);
+            self.geometry.last_inner_size.set(applied);
             webview.resize(applied);
         }
     }
@@ -2444,13 +2743,13 @@ impl WebViewDelegate for Delegate {
     }
 
     fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
-        let hwnd = hwnd_of(&self.window);
+        let hwnd = hwnd_of(&self.runtime.window);
         match control {
             EmbedderControl::InputMethod(input_method) => {
-                self.input_method.set(Some(input_method.id()));
+                self.input_ui.input_method.set(Some(input_method.id()));
                 let rect = input_method.position();
-                self.window.set_ime_allowed(true);
-                self.window.set_ime_cursor_area(
+                self.runtime.window.set_ime_allowed(true);
+                self.runtime.window.set_ime_cursor_area(
                     PhysicalPosition::new(rect.min.x, rect.min.y),
                     PhysicalSize::new(rect.width(), rect.height()),
                 );
@@ -2462,9 +2761,9 @@ impl WebViewDelegate for Delegate {
                 // WebView history URL when available) and the `Capabilities` ACL.
                 let same_origin = self.is_active_page_origin(&webview);
                 let reply = if !same_origin {
-                    Err("このオリジンではネイティブブリッジを利用できません".to_owned())
+                    Err("Native bridge is unavailable for this origin".to_owned())
                 } else {
-                    match bridge::classify_command(prompt.message(), &self.session_token) {
+                    match bridge::classify_command(prompt.message(), &self.security.session_token) {
                         BridgeCommand::Window(command) => self.handle_window_command(
                             command,
                             prompt.current_value(),
@@ -2479,7 +2778,7 @@ impl WebViewDelegate for Delegate {
                                 &webview,
                             ),
                         BridgeCommand::AppAsync { call_id, command } => {
-                            match self.capabilities.check_app_command(command) {
+                            match self.security.capabilities.check_app_command(command) {
                                 Ok(()) => {
                                     let payload = prompt.current_value();
                                     self.queue_async(
@@ -2495,13 +2794,16 @@ impl WebViewDelegate for Delegate {
                             }
                         }
                         BridgeCommand::Rejected(err) => Err(err),
-                        BridgeCommand::App(cmd) => match self.capabilities.check_app_command(cmd) {
-                            Ok(()) => self
-                                .handler
-                                .borrow_mut()
-                                .handle_request(cmd, prompt.current_value()),
-                            Err(err) => Err(err),
-                        },
+                        BridgeCommand::App(cmd) => {
+                            match self.security.capabilities.check_app_command(cmd) {
+                                Ok(()) => self
+                                    .runtime
+                                    .handler
+                                    .borrow_mut()
+                                    .handle_request(cmd, prompt.current_value()),
+                                Err(err) => Err(err),
+                            }
+                        }
                     }
                 };
                 let encoded = match reply {
@@ -2514,18 +2816,18 @@ impl WebViewDelegate for Delegate {
             EmbedderControl::SimpleDialog(SimpleDialog::Alert(alert)) => {
                 embedder_ui::show_alert(
                     hwnd,
-                    &self.default_title,
+                    &self.geometry.default_title,
                     alert.message(),
-                    self.non_interactive,
+                    self.runtime.non_interactive,
                 );
                 alert.confirm();
             }
             EmbedderControl::SimpleDialog(SimpleDialog::Confirm(confirm)) => {
                 if embedder_ui::show_confirm(
                     hwnd,
-                    &self.default_title,
+                    &self.geometry.default_title,
                     confirm.message(),
-                    self.non_interactive,
+                    self.runtime.non_interactive,
                 ) {
                     confirm.confirm();
                 } else {
@@ -2572,7 +2874,7 @@ impl WebViewDelegate for Delegate {
                     pos.min.x,
                     pos.max.y,
                     &entries,
-                    self.non_interactive,
+                    self.runtime.non_interactive,
                 ) && let Some(&option_id) = option_ids.get(menu_id.saturating_sub(1) as usize)
                 {
                     if select.allow_select_multiple() {
@@ -2616,7 +2918,7 @@ impl WebViewDelegate for Delegate {
                     pos.min.x,
                     pos.min.y,
                     &entries,
-                    self.non_interactive,
+                    self.runtime.non_interactive,
                 ) && let Some(&action) = actions.get(menu_id.saturating_sub(1) as usize)
                 {
                     menu.select(action);
@@ -2625,7 +2927,7 @@ impl WebViewDelegate for Delegate {
                 }
             }
             EmbedderControl::FilePicker(mut picker) => {
-                if !self.capabilities.allow_file_dialogs {
+                if !self.security.capabilities.allow_file_dialogs {
                     picker.dismiss();
                     return;
                 }
@@ -2633,7 +2935,7 @@ impl WebViewDelegate for Delegate {
                     if let Some(path) = embedder_ui::show_select_folder_dialog(
                         hwnd,
                         "Select folder",
-                        self.non_interactive,
+                        self.runtime.non_interactive,
                     ) {
                         picker.select(&[path]);
                         picker.submit();
@@ -2651,7 +2953,7 @@ impl WebViewDelegate for Delegate {
                     hwnd,
                     &extensions,
                     picker.allow_select_multiple(),
-                    self.non_interactive,
+                    self.runtime.non_interactive,
                 ) {
                     Ok(Some(paths)) => {
                         picker.select(&paths);
@@ -2661,9 +2963,9 @@ impl WebViewDelegate for Delegate {
                     Err(err) => {
                         embedder_ui::show_alert(
                             hwnd,
-                            &self.default_title,
+                            &self.geometry.default_title,
                             &err,
-                            self.non_interactive,
+                            self.runtime.non_interactive,
                         );
                         picker.dismiss();
                     }
@@ -2675,24 +2977,25 @@ impl WebViewDelegate for Delegate {
                     .map(|c| (c.red, c.green, c.blue))
                     .unwrap_or((0, 0, 0));
                 if let Some((red, green, blue)) =
-                    embedder_ui::show_color_picker(hwnd, initial, self.non_interactive)
+                    embedder_ui::show_color_picker(hwnd, initial, self.runtime.non_interactive)
                 {
                     picker.select(Some(RgbColor { red, green, blue }));
                 }
                 picker.submit();
             }
             EmbedderControl::Tooltip(tooltip) => {
+                // Native tracking tooltips are only implemented on Windows.
                 #[cfg(not(target_os = "windows"))]
                 let _ = tooltip;
                 #[cfg(target_os = "windows")]
-                if self.native_tooltips && !self.non_interactive {
+                if self.input_ui.native_tooltips && !self.runtime.non_interactive {
                     self.dismiss_native_tooltip();
                     if let Some(popup) = crate::native_tooltip::NativeTooltip::show(
                         hwnd,
                         &tooltip.text,
-                        self.window.scale_factor(),
+                        self.runtime.window.scale_factor(),
                     ) {
-                        *self.tooltip.borrow_mut() = Some((tooltip.id, popup));
+                        *self.input_ui.tooltip.borrow_mut() = Some((tooltip.id, popup));
                     }
                 }
             }
@@ -2703,6 +3006,7 @@ impl WebViewDelegate for Delegate {
         #[cfg(target_os = "windows")]
         {
             let matches = self
+                .input_ui
                 .tooltip
                 .borrow()
                 .as_ref()
@@ -2711,9 +3015,9 @@ impl WebViewDelegate for Delegate {
                 self.dismiss_native_tooltip();
             }
         }
-        if self.input_method.get() == Some(id) {
-            self.input_method.set(None);
-            self.window.set_ime_allowed(false);
+        if self.input_ui.input_method.get() == Some(id) {
+            self.input_ui.input_method.set(None);
+            self.runtime.window.set_ime_allowed(false);
         }
     }
 }
@@ -2762,7 +3066,7 @@ fn handle_keyboard_input(
         return;
     }
     let reload = classify_reload_shortcut(
-        delegate.allow_reload_shortcuts,
+        delegate.input_ui.allow_reload_shortcuts,
         composing,
         modifiers,
         &event.logical_key,
@@ -2770,8 +3074,8 @@ fn handle_keyboard_input(
     if reload != ReloadShortcut::None {
         if event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
             match reload {
-                ReloadShortcut::Reload => delegate.reload_requested.set(true),
-                ReloadShortcut::HardReload => delegate.hard_reload_requested.set(true),
+                ReloadShortcut::Reload => delegate.lifecycle.reload_requested.set(true),
+                ReloadShortcut::HardReload => delegate.lifecycle.hard_reload_requested.set(true),
                 ReloadShortcut::None => {}
             }
         }
@@ -2807,40 +3111,32 @@ fn handle_keyboard_input(
     )));
 }
 
-fn close_timed_out(started: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(started) > CLOSE_TIMEOUT
-}
-
-fn close_poll_deadline(now: Instant) -> Instant {
-    now + CLOSE_POLL_INTERVAL
-}
-
 fn request_close(webview: &WebView, delegate: &Rc<Delegate>) {
-    if delegate.allow_async_close {
-        delegate.exit_requested.set(true);
-        delegate.waker.wake();
+    if delegate.lifecycle.allow_async_close {
+        delegate.lifecycle.exit_requested.set(true);
+        delegate.runtime.waker.wake();
         return;
     }
-    if delegate.close_in_progress.get() || delegate.should_exit.get() {
+    if delegate.lifecycle.close_in_progress.get() || delegate.lifecycle.should_exit.get() {
         return;
     }
     delegate.flush_pending_move(true);
-    delegate.close_in_progress.set(true);
+    delegate.lifecycle.close_in_progress.set(true);
     let started = Instant::now();
-    delegate.close_started_at.set(Some(started));
+    delegate.lifecycle.close_started_at.set(Some(started));
     let delegate_cb = delegate.clone();
     webview.evaluate_javascript(BEFORE_CLOSE_SCRIPT, move |result| {
-        if delegate_cb.close_started_at.get() != Some(started) {
+        if delegate_cb.lifecycle.close_started_at.get() != Some(started) {
             return;
         }
-        delegate_cb.close_started_at.set(None);
-        delegate_cb.close_in_progress.set(false);
+        delegate_cb.lifecycle.close_started_at.set(None);
+        delegate_cb.lifecycle.close_in_progress.set(false);
         if matches!(result, Ok(JSValue::Boolean(true))) {
-            delegate_cb.should_exit.set(true);
+            delegate_cb.lifecycle.should_exit.set(true);
         } else if let Err(err) = result {
             eprintln!("[window] Before-close hook failed: {err:?}");
         }
-        delegate_cb.waker.wake();
+        delegate_cb.runtime.waker.wake();
     });
 }
 
@@ -2848,28 +3144,28 @@ fn request_close(webview: &WebView, delegate: &Rc<Delegate>) {
 /// app with unsaved state (the memo's autosave window) can flush first and
 /// veto a reload that would discard it.
 fn handle_reload_requests(webview: &WebView, delegate: &Rc<Delegate>, servo: &Servo) {
-    let hard = delegate.hard_reload_requested.replace(false);
-    let normal = delegate.reload_requested.replace(false);
+    let hard = delegate.lifecycle.hard_reload_requested.replace(false);
+    let normal = delegate.lifecycle.reload_requested.replace(false);
     if !hard && !normal {
         return;
     }
-    if delegate.reload_in_progress.get()
-        || delegate.close_in_progress.get()
-        || delegate.exit_requested.get()
-        || delegate.should_exit.get()
+    if delegate.lifecycle.reload_in_progress.get()
+        || delegate.lifecycle.close_in_progress.get()
+        || delegate.lifecycle.exit_requested.get()
+        || delegate.lifecycle.should_exit.get()
     {
         return;
     }
     delegate.flush_pending_move(true);
-    delegate.reload_in_progress.set(true);
+    delegate.lifecycle.reload_in_progress.set(true);
     let delegate_cb = delegate.clone();
     let webview_cb = webview.clone();
     let servo_cb = hard.then(|| servo.clone());
     webview.evaluate_javascript(BEFORE_CLOSE_SCRIPT, move |result| {
-        delegate_cb.reload_in_progress.set(false);
+        delegate_cb.lifecycle.reload_in_progress.set(false);
         if matches!(result, Ok(JSValue::Boolean(true)))
-            && !delegate_cb.should_exit.get()
-            && !delegate_cb.close_in_progress.get()
+            && !delegate_cb.lifecycle.should_exit.get()
+            && !delegate_cb.lifecycle.close_in_progress.get()
         {
             if let Some(servo) = servo_cb {
                 servo.network_manager().clear_cache();
@@ -2878,23 +3174,24 @@ fn handle_reload_requests(webview: &WebView, delegate: &Rc<Delegate>, servo: &Se
         } else if let Err(err) = result {
             eprintln!("[window] Before-reload hook failed: {err:?}");
         }
-        delegate_cb.waker.wake();
+        delegate_cb.runtime.waker.wake();
     });
 }
 
 fn async_quit_pending(delegate: &Delegate) -> bool {
     delegate
         .lifecycle
+        .controller
         .current()
         .is_some_and(|attempt| attempt.action == LifecycleAction::Quit)
 }
 
 fn begin_async_lifecycle(webview: &WebView, delegate: &Rc<Delegate>, action: LifecycleAction) {
-    let Some(attempt) = delegate.lifecycle.begin(action, Instant::now()) else {
+    let Some(attempt) = delegate.lifecycle.controller.begin(action, Instant::now()) else {
         return;
     };
     if webview.load_status() != LoadStatus::Complete || !delegate.is_active_page_origin(webview) {
-        delegate.lifecycle.deny();
+        delegate.lifecycle.controller.deny();
         return;
     }
     delegate.flush_pending_move(true);
@@ -2907,19 +3204,20 @@ fn begin_async_lifecycle(webview: &WebView, delegate: &Rc<Delegate>, action: Lif
         };
         delegate_cb
             .lifecycle
+            .controller
             .transition(attempt, phase, Instant::now());
-        delegate_cb.waker.wake();
+        delegate_cb.runtime.waker.wake();
     });
 }
 
 fn poll_async_lifecycle(webview: &WebView, delegate: &Rc<Delegate>) {
     let now = Instant::now();
-    delegate.lifecycle.expire(now);
-    let Some(attempt) = delegate.lifecycle.current() else {
+    delegate.lifecycle.controller.expire(now);
+    let Some(attempt) = delegate.lifecycle.controller.current() else {
         return;
     };
     if webview.load_status() != LoadStatus::Complete || !delegate.is_active_page_origin(webview) {
-        delegate.lifecycle.deny();
+        delegate.lifecycle.controller.deny();
         return;
     }
     if attempt.phase != LifecyclePhase::Waiting {
@@ -2927,8 +3225,9 @@ fn poll_async_lifecycle(webview: &WebView, delegate: &Rc<Delegate>) {
     }
     delegate
         .lifecycle
+        .controller
         .transition(attempt, LifecyclePhase::Reading, now);
-    let Some(reading) = delegate.lifecycle.current() else {
+    let Some(reading) = delegate.lifecycle.controller.current() else {
         return;
     };
     if reading.phase != LifecyclePhase::Reading {
@@ -2943,16 +3242,17 @@ fn poll_async_lifecycle(webview: &WebView, delegate: &Rc<Delegate>) {
         };
         delegate_cb
             .lifecycle
+            .controller
             .transition(reading, phase, Instant::now());
         if phase != LifecyclePhase::Waiting {
-            delegate_cb.waker.wake();
+            delegate_cb.runtime.waker.wake();
         }
     });
 }
 
 fn cancel_async_lifecycle(webview: &WebView, delegate: &Delegate) {
-    let pending = delegate.lifecycle.current();
-    delegate.lifecycle.clear();
+    let pending = delegate.lifecycle.controller.current();
+    delegate.lifecycle.controller.clear();
     if let Some(attempt) = pending
         && webview.load_status() == LoadStatus::Complete
         && delegate.is_active_page_origin(webview)
@@ -2962,13 +3262,13 @@ fn cancel_async_lifecycle(webview: &WebView, delegate: &Delegate) {
 }
 
 fn process_individual_lifecycle(webview: &WebView, delegate: &Rc<Delegate>, servo: &Servo) {
-    let close = delegate.exit_requested.replace(false);
-    let hard = delegate.hard_reload_requested.replace(false);
-    let reload = delegate.reload_requested.replace(false);
-    if delegate.should_exit.get() {
+    let close = delegate.lifecycle.exit_requested.replace(false);
+    let hard = delegate.lifecycle.hard_reload_requested.replace(false);
+    let reload = delegate.lifecycle.reload_requested.replace(false);
+    if delegate.lifecycle.should_exit.get() {
         return;
     }
-    if delegate.lifecycle.current().is_none() {
+    if delegate.lifecycle.controller.current().is_none() {
         if close {
             begin_async_lifecycle(webview, delegate, LifecycleAction::Close);
         } else if hard || reload {
@@ -2981,15 +3281,15 @@ fn process_individual_lifecycle(webview: &WebView, delegate: &Rc<Delegate>, serv
         }
     }
     poll_async_lifecycle(webview, delegate);
-    let Some(attempt) = delegate.lifecycle.current() else {
+    let Some(attempt) = delegate.lifecycle.controller.current() else {
         return;
     };
     match attempt.phase {
         LifecyclePhase::Allowed => {
-            delegate.lifecycle.clear();
+            delegate.lifecycle.controller.clear();
             delegate.revoke_document_access();
             match attempt.action {
-                LifecycleAction::Close => delegate.should_exit.set(true),
+                LifecycleAction::Close => delegate.lifecycle.should_exit.set(true),
                 LifecycleAction::HardReload => {
                     servo.network_manager().clear_cache();
                     webview.reload();
@@ -3005,14 +3305,14 @@ fn process_individual_lifecycle(webview: &WebView, delegate: &Rc<Delegate>, serv
 
 fn handle_async_lifecycle(state: &State) {
     let primary = &state.delegate;
-    let quit = primary.exit_requested.replace(false);
+    let quit = primary.lifecycle.exit_requested.replace(false);
     if quit
-        && !primary.should_exit.get()
-        && primary.lifecycle.current().is_none()
+        && !primary.lifecycle.should_exit.get()
+        && primary.lifecycle.controller.current().is_none()
         && state
             .child_windows
             .iter()
-            .all(|child| child.delegate.lifecycle.current().is_none())
+            .all(|child| child.delegate.lifecycle.controller.current().is_none())
     {
         begin_async_lifecycle(&state.webview, primary, LifecycleAction::Quit);
         for child in &state.child_windows {
@@ -3030,26 +3330,31 @@ fn handle_async_lifecycle(state: &State) {
         let mut all_allowed = true;
         let mut denied = false;
         for (delegate, webview) in views.clone() {
-            delegate.exit_requested.set(false);
-            delegate.reload_requested.set(false);
-            delegate.hard_reload_requested.set(false);
+            delegate.lifecycle.exit_requested.set(false);
+            delegate.lifecycle.reload_requested.set(false);
+            delegate.lifecycle.hard_reload_requested.set(false);
             poll_async_lifecycle(webview, delegate);
-            let phase = delegate.lifecycle.current().map(|attempt| attempt.phase);
-            all_allowed &= phase == Some(LifecyclePhase::Allowed) && !delegate.should_exit.get();
-            denied |= phase == Some(LifecyclePhase::Denied) || delegate.should_exit.get();
+            let phase = delegate
+                .lifecycle
+                .controller
+                .current()
+                .map(|attempt| attempt.phase);
+            all_allowed &=
+                phase == Some(LifecyclePhase::Allowed) && !delegate.lifecycle.should_exit.get();
+            denied |= phase == Some(LifecyclePhase::Denied) || delegate.lifecycle.should_exit.get();
         }
         if denied {
             for (delegate, webview) in views {
                 cancel_async_lifecycle(webview, delegate);
             }
             // Wake to process child openings held until the quit decision.
-            primary.waker.wake();
+            primary.runtime.waker.wake();
         } else if all_allowed {
             for (delegate, _) in views {
-                delegate.lifecycle.clear();
+                delegate.lifecycle.controller.clear();
                 delegate.revoke_document_access();
             }
-            primary.should_exit.set(true);
+            primary.lifecycle.should_exit.set(true);
         }
     } else {
         process_individual_lifecycle(&state.webview, primary, &state.servo);
@@ -3058,11 +3363,11 @@ fn handle_async_lifecycle(state: &State) {
         }
     }
     // JS evaluation callbacks and app IPC remain serviceable during a save.
-    if primary.lifecycle.current().is_some()
+    if primary.lifecycle.controller.current().is_some()
         || state
             .child_windows
             .iter()
-            .any(|child| child.delegate.lifecycle.current().is_some())
+            .any(|child| child.delegate.lifecycle.controller.current().is_some())
     {
         state.servo.spin_event_loop();
     }
@@ -3072,7 +3377,7 @@ fn target_delegate_and_webview(
     state: &State,
     target: WindowId,
 ) -> Option<(&Rc<Delegate>, &WebView)> {
-    if state.delegate.window.id() == target {
+    if state.delegate.runtime.window.id() == target {
         Some((&state.delegate, &state.webview))
     } else {
         state
@@ -3084,7 +3389,7 @@ fn target_delegate_and_webview(
 }
 
 fn dispatch_window_messages(state: &State) -> bool {
-    let broker = &state.delegate.window_messages;
+    let broker = &state.delegate.ipc.window_messages;
     let mut dispatched = false;
     loop {
         let Some(message) = broker.borrow_mut().pop() else {
@@ -3100,9 +3405,11 @@ fn dispatch_window_messages(state: &State) -> bool {
         if !sender.accepts_window_messages(source)
             || !recipient.accepts_window_messages(target)
             || !sender
+                .security
                 .capabilities
                 .permits_window_message_topic(&message.topic)
             || !recipient
+                .security
                 .capabilities
                 .permits_window_message_topic(&message.topic)
         {
@@ -3114,9 +3421,9 @@ fn dispatch_window_messages(state: &State) -> bool {
             webview.url().is_some_and(|url| {
                 bridge::allows_navigation_for_origin_with_fs(
                     url.as_str(),
-                    root.initial_url.as_str(),
-                    root.initial_file_dir.as_deref(),
-                    root.dev_origin.as_ref(),
+                    root.security.initial_url.as_str(),
+                    root.security.initial_file_dir.as_deref(),
+                    root.security.dev_origin.as_ref(),
                 )
             })
         };
@@ -3124,7 +3431,7 @@ fn dispatch_window_messages(state: &State) -> bool {
             continue;
         }
         let Some(script) = bridge::window_message_script(
-            recipient.initial_url.as_str(),
+            recipient.security.initial_url.as_str(),
             &message.to.scope,
             &message.from.id,
             &message.topic,
@@ -3149,7 +3456,7 @@ fn deliver_async_reply(
         return;
     }
     if let Some(script) = bridge::resolve_async_script_for_origin(
-        delegate.initial_url.as_str(),
+        delegate.security.initial_url.as_str(),
         call_id,
         ok,
         payload,
@@ -3167,6 +3474,7 @@ fn send_async_reply(
     payload: String,
     is_json: bool,
 ) {
+    // Event loop already closed before async worker reply arrived.
     let _ = waker.0.send_event(HostEvent::AsyncIpcReply {
         target_window,
         call_id,
@@ -3177,8 +3485,8 @@ fn send_async_reply(
 }
 
 fn start_capture(delegate: &Delegate, webview: &WebView, pending: PendingCapture) -> bool {
-    let waker = delegate.waker.clone();
-    let target_window = delegate.window.id();
+    let waker = delegate.runtime.waker.clone();
+    let target_window = delegate.runtime.window.id();
     let PendingCapture {
         format,
         suggested,
@@ -3192,6 +3500,7 @@ fn start_capture(delegate: &Delegate, webview: &WebView, pending: PendingCapture
                 crate::json::json_string(err)
             ),
         };
+        // Event loop already closed before capture completion arrived.
         let _ = waker.0.send_event(HostEvent::CaptureFinished {
             target_window,
             call_id,
@@ -3199,8 +3508,8 @@ fn start_capture(delegate: &Delegate, webview: &WebView, pending: PendingCapture
             reply_result,
         });
     };
-    delegate.capture_in_progress.set(true);
-    let slot = match delegate.async_workers.try_reserve() {
+    delegate.ipc.capture_in_progress.set(true);
+    let slot = match delegate.ipc.async_workers.try_reserve() {
         Ok(slot) => slot,
         Err(err) => {
             finish(Err(err));
@@ -3212,10 +3521,10 @@ fn start_capture(delegate: &Delegate, webview: &WebView, pending: PendingCapture
         CaptureFormat::Pdf => "pdf",
     };
     let Some(dest) = embedder_ui::show_save_file_dialog(
-        hwnd_of(&delegate.window),
+        hwnd_of(&delegate.runtime.window),
         &suggested,
         &[ext.to_owned()],
-        delegate.non_interactive,
+        delegate.runtime.non_interactive,
     ) else {
         finish(Err("cancelled".to_owned()));
         return false;
@@ -3229,7 +3538,7 @@ fn start_capture(delegate: &Delegate, webview: &WebView, pending: PendingCapture
                     let saved = match format {
                         CaptureFormat::Png => image
                             .save(&dest)
-                            .map_err(|err| format!("PNG 保存失敗: {err}")),
+                            .map_err(|err| format!("Failed to save PNG: {err}")),
                         CaptureFormat::Pdf => platform_services::encode_rgba_as_raster_pdf(
                             image.width(),
                             image.height(),
@@ -3237,7 +3546,7 @@ fn start_capture(delegate: &Delegate, webview: &WebView, pending: PendingCapture
                         )
                         .and_then(|pdf| {
                             std::fs::write(&dest, &pdf)
-                                .map_err(|err| format!("PDF 保存失敗: {err}"))
+                                .map_err(|err| format!("Failed to save PDF: {err}"))
                         }),
                     };
                     drop(slot);
@@ -3248,12 +3557,10 @@ fn start_capture(delegate: &Delegate, webview: &WebView, pending: PendingCapture
                     }));
                 });
             if let Err(err) = worker {
-                finish(Err(format!(
-                    "キャプチャ保存処理を開始できませんでした: {err}"
-                )));
+                finish(Err(format!("Failed to start capture save worker: {err}")));
             }
         }
-        Err(err) => finish(Err(format!("キャプチャ失敗: {err:?}"))),
+        Err(err) => finish(Err(format!("Capture failed: {err:?}"))),
     });
     true
 }
@@ -3271,11 +3578,11 @@ fn spawn_child_window(
         } = pending
         {
             send_async_reply(
-                &state.delegate.waker,
+                &state.delegate.runtime.waker,
                 origin_window,
                 cid,
                 false,
-                "子ウィンドウの上限数に達しています".to_owned(),
+                "Child window limit reached".to_owned(),
                 false,
             );
         }
@@ -3299,16 +3606,16 @@ fn spawn_child_window(
         ),
         PendingChildWindow::FromServoRequest(_) => (
             None,
-            state.delegate.default_title.clone(),
+            state.delegate.geometry.default_title.clone(),
             800,
             600,
-            state.delegate.initial_url.clone(),
+            state.delegate.security.initial_url.clone(),
         ),
     };
     let send_open_err = |reason: &str| {
         if let Some((origin_window, cid)) = origin_and_call_id {
             send_async_reply(
-                &state.delegate.waker,
+                &state.delegate.runtime.waker,
                 origin_window,
                 cid,
                 false,
@@ -3324,31 +3631,31 @@ fn spawn_child_window(
         .with_decorations(true)
         .with_visible(true);
     let Ok(window) = event_loop.create_window(attributes) else {
-        send_open_err("子ウィンドウの作成に失敗しました");
+        send_open_err("Failed to create child window");
         return;
     };
     let window = Rc::new(window);
     let window_id = window.id();
-    let dark = state.delegate.dark_theme.get();
+    let dark = state.delegate.platform.dark_theme.get();
     platform_services::apply_dwm_dark_mode(hwnd_of(&window), dark);
 
     let Ok(display_handle) = event_loop.display_handle() else {
-        send_open_err("ディスプレイハンドルの取得に失敗しました");
+        send_open_err("Failed to acquire display handle");
         return;
     };
     let Ok(win_handle) = window.window_handle() else {
-        send_open_err("ウィンドウハンドルの取得に失敗しました");
+        send_open_err("Failed to acquire window handle");
         return;
     };
     let Ok(rc) = WindowRenderingContext::new(display_handle, win_handle, window.inner_size())
     else {
-        send_open_err("レンダリングコンテキストの作成に失敗しました");
+        send_open_err("Failed to create rendering context");
         return;
     };
     let child_rc = Rc::new(rc);
     if let Err(err) = child_rc.make_current() {
         send_open_err(&format!(
-            "子ウィンドウのレンダリングコンテキストを有効にできませんでした: {err:?}"
+            "Failed to activate child window rendering context: {err:?}"
         ));
         return;
     }
@@ -3357,73 +3664,86 @@ fn spawn_child_window(
     let child_ucm = Rc::new(UserContentManager::new(&state.servo));
     child_ucm.add_script(Rc::new(UserScript::new(
         bridge::render_preload_script_for_origin(
-            &state.delegate.session_token,
+            &state.delegate.security.session_token,
             child_initial_url.as_str(),
         ),
         None,
     )));
 
     let child_delegate = Rc::new(Delegate {
-        default_title: title_owned,
-        explicit_title: RefCell::new(None),
-        last_observed_fullscreen: Cell::new(window.fullscreen().is_some()),
-        consumed_f11: Cell::new(None),
-        last_inner_size: Cell::new(window.inner_size()),
-        min_size: MIN_SET_WINDOW_SIZE,
-        max_size: MAX_SET_WINDOW_SIZE,
-        window: window.clone(),
-        waker: state.delegate.waker.clone(),
-        handler: state.delegate.handler.clone(),
-        session_token: state.delegate.session_token.clone(),
-        capabilities: state.delegate.capabilities.attenuate_for_child(),
-        dev_origin: state.delegate.dev_origin.clone(),
-        initial_url: child_initial_url,
-        initial_file_dir: child_file_dir,
-        autostart_app_name: state.delegate.autostart_app_name,
-        autostart_args: state.delegate.autostart_args.clone(),
-        crash_dir: state.delegate.crash_dir.clone(),
-        files: RefCell::new(FileAccessRegistry::new()),
-        directory_watches: RefCell::default(),
-        document: lifecycle::DocumentLifetime::default(),
-        tray: state.delegate.tray.clone(),
-        presentations: false,
-        tray_active: false,
-        close_to_tray: false,
-        non_interactive: state.delegate.non_interactive,
-        allow_reload_shortcuts: state.delegate.allow_reload_shortcuts,
-        dark_theme: Cell::new(dark),
-        window_visible: Cell::new(true),
-        input_method: Cell::new(None),
-        #[cfg(target_os = "windows")]
-        tooltip: RefCell::new(None),
-        #[cfg(target_os = "windows")]
-        native_tooltips: state.delegate.native_tooltips,
-        animating: Cell::new(false),
-        has_painted: Cell::new(false),
-        close_in_progress: Cell::new(false),
-        close_started_at: Cell::new(None),
-        should_exit: Cell::new(false),
-        exit_requested: Cell::new(false),
-        reload_in_progress: Cell::new(false),
-        reload_requested: Cell::new(false),
-        hard_reload_requested: Cell::new(false),
-        allow_async_close: state.delegate.allow_async_close,
-        lifecycle: Lifecycle::default(),
-        primary_down: Cell::new(false),
-        pending_move: Cell::new(None),
-        ignore_move_until: Cell::new(None),
-        pending_captures: RefCell::new(VecDeque::new()),
-        capture_in_progress: Cell::new(false),
-        pending_session_ops: RefCell::new(VecDeque::new()),
-        pending_child_windows: RefCell::new(VecDeque::new()),
-        pending_async_tasks: RefCell::new(VecDeque::new()),
-        pending_async_bytes: Cell::new(0),
-        pending_page_events: RefCell::new(VecDeque::new()),
-        async_workers: state.delegate.async_workers.clone(),
-        cached_site_data_json: RefCell::new("[]".to_owned()),
-        window_messages: state.delegate.window_messages.clone(),
-        window_message_lifetime: Rc::new(()),
-        window_message_primary: false,
+        runtime: HostRuntime {
+            window: window.clone(),
+            waker: state.delegate.runtime.waker.clone(),
+            handler: state.delegate.runtime.handler.clone(),
+            crash_dir: state.delegate.runtime.crash_dir.clone(),
+            non_interactive: state.delegate.runtime.non_interactive,
+        },
+        security: SecurityContext {
+            session_token: state.delegate.security.session_token.clone(),
+            capabilities: state.delegate.security.capabilities.attenuate_for_child(),
+            dev_origin: state.delegate.security.dev_origin.clone(),
+            initial_url: child_initial_url,
+            initial_file_dir: child_file_dir,
+            files: RefCell::new(FileAccessRegistry::new()),
+            directory_watches: RefCell::default(),
+            document: lifecycle::DocumentLifetime::default(),
+        },
+        geometry: WindowGeometryState {
+            default_title: title_owned,
+            explicit_title: RefCell::new(None),
+            last_observed_fullscreen: Cell::new(window.fullscreen().is_some()),
+            consumed_f11: Cell::new(None),
+            last_inner_size: Cell::new(window.inner_size()),
+            min_size: MIN_SET_WINDOW_SIZE,
+            max_size: MAX_SET_WINDOW_SIZE,
+            window_visible: Cell::new(true),
+            animating: Cell::new(false),
+            has_painted: Cell::new(false),
+            move_debounce: MoveDebounce::default(),
+        },
+        platform: PlatformIntegration {
+            autostart_app_name: state.delegate.platform.autostart_app_name.clone(),
+            autostart_args: state.delegate.platform.autostart_args.clone(),
+            tray: state.delegate.platform.tray.clone(),
+            presentations: false,
+            tray_active: false,
+            close_to_tray: false,
+            dark_theme: Cell::new(dark),
+        },
+        input_ui: InputUiState {
+            allow_reload_shortcuts: state.delegate.input_ui.allow_reload_shortcuts,
+            primary_down: Cell::new(false),
+            input_method: Cell::new(None),
+            #[cfg(target_os = "windows")]
+            tooltip: RefCell::new(None),
+            #[cfg(target_os = "windows")]
+            native_tooltips: state.delegate.input_ui.native_tooltips,
+        },
+        lifecycle: LifecycleState {
+            allow_async_close: state.delegate.lifecycle.allow_async_close,
+            close_in_progress: Cell::new(false),
+            close_started_at: Cell::new(None),
+            should_exit: Cell::new(false),
+            exit_requested: Cell::new(false),
+            reload_in_progress: Cell::new(false),
+            reload_requested: Cell::new(false),
+            hard_reload_requested: Cell::new(false),
+            controller: Lifecycle::default(),
+        },
+        ipc: IpcBridgeState {
+            pending_captures: RefCell::new(VecDeque::new()),
+            capture_in_progress: Cell::new(false),
+            pending_session_ops: RefCell::new(VecDeque::new()),
+            pending_child_windows: RefCell::new(VecDeque::new()),
+            pending_async_tasks: RefCell::new(VecDeque::new()),
+            pending_async_bytes: AsyncByteBudget::default(),
+            pending_page_events: RefCell::new(VecDeque::new()),
+            async_workers: state.delegate.ipc.async_workers.clone(),
+            cached_site_data_json: RefCell::new("[]".to_owned()),
+            window_messages: state.delegate.ipc.window_messages.clone(),
+            window_message_lifetime: Rc::new(()),
+            window_message_primary: false,
+        },
     });
 
     let scale = Scale::new(window.scale_factor() as f32);
@@ -3460,7 +3780,7 @@ fn spawn_child_window(
 
     if let Some((origin_window, cid)) = origin_and_call_id {
         send_async_reply(
-            &state.delegate.waker,
+            &state.delegate.runtime.waker,
             origin_window,
             cid,
             true,
@@ -3478,7 +3798,7 @@ impl ApplicationHandler<HostEvent> for App {
         let config = self.config.take().expect("HostConfig already consumed");
         let handler = self.handler.take().expect("HostHandler already consumed");
         let background_polling = handler.wants_background_polling();
-        let non_interactive = self.self_test.is_some() || self.screenshot_job.is_some();
+        let non_interactive = self.automation.is_some() || self.screenshot_job.is_some();
 
         let (min_size, max_size) = self.window_limits;
 
@@ -3496,7 +3816,7 @@ impl ApplicationHandler<HostEvent> for App {
                     );
                     if !forwarded {
                         self.startup_error = Some(format!(
-                            "起動済みのインスタンスに引数を転送できませんでした ({mutex_name})"
+                            "Failed to forward launch arguments to the running instance ({mutex_name})"
                         ));
                     }
                     event_loop.exit();
@@ -3504,7 +3824,7 @@ impl ApplicationHandler<HostEvent> for App {
                 }
                 Err(err) => {
                     self.startup_error =
-                        Some(format!("単一インスタンスロックの取得に失敗しました: {err}"));
+                        Some(format!("Failed to acquire single-instance lock: {err}"));
                     event_loop.exit();
                     return;
                 }
@@ -3515,7 +3835,7 @@ impl ApplicationHandler<HostEvent> for App {
 
         #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut attributes = Window::default_attributes()
-            .with_title(config.title)
+            .with_title(&config.title)
             .with_inner_size(LogicalSize::new(
                 f64::from(config.window.initial_size.width),
                 f64::from(config.window.initial_size.height),
@@ -3568,7 +3888,7 @@ impl ApplicationHandler<HostEvent> for App {
             && !non_interactive
             && let Err(err) = platform_services::set_window_opacity(hwnd, opacity)
         {
-            eprintln!("[window] 初期不透明度の適用をスキップしました: {err}");
+            eprintln!("[window] Skipped applying initial opacity: {err}");
         }
 
         let wants_os_monitor = !non_interactive
@@ -3579,20 +3899,21 @@ impl ApplicationHandler<HostEvent> for App {
         let tray = if wants_os_monitor {
             let proxy = self.waker.0.clone();
             let tray_cfg = TrayConfig {
-                tooltip: config.title.to_owned(),
+                tooltip: config.title.clone(),
                 presentations: config.window.presentations,
                 show_tray_icon: config.window.enable_tray,
                 hotkey: config.window.global_hotkey,
                 instance_window_tag: config.instance_tag.clone(),
             };
             match TrayHandle::start(tray_cfg, move |action| {
+                // Event loop already closed while tray listener was shutting down.
                 let _ = proxy.send_event(HostEvent::Tray(action));
             }) {
                 Ok(handle) => Some(Rc::new(handle)),
                 Err(err) => {
                     if config.window.enable_tray || config.window.global_hotkey.is_some() {
                         eprintln!(
-                            "[tray] システムトレイ / OS 監視の初期化をスキップしました: {err}"
+                            "[tray] Skipped system tray / OS event monitor initialization: {err}"
                         );
                     }
                     None
@@ -3651,7 +3972,7 @@ impl ApplicationHandler<HostEvent> for App {
                 )
                 .is_err()
             {
-                eprintln!("dn:// プロトコル登録に失敗しました");
+                eprintln!("Failed to register dn:// protocol handler");
             }
             servo_builder = servo_builder.protocol_registry(registry);
         }
@@ -3688,78 +4009,101 @@ impl ApplicationHandler<HostEvent> for App {
             .initial_deep_link
             .into_iter()
             .map(|uri| PageEvent {
-                name: "deep-link",
+                name: Cow::Borrowed("deep-link"),
                 json: crate::json::json_string(&uri),
             })
             .collect();
 
         let initial_url = config.url.clone();
         let initial_file_dir = bridge::resolve_initial_file_dir(initial_url.as_str());
+        let move_debounce = MoveDebounce::default();
+        move_debounce.suppress_for_grace(Instant::now());
         let delegate = Rc::new(Delegate {
-            default_title: config.title.to_owned(),
-            explicit_title: RefCell::new(None),
-            last_observed_fullscreen: Cell::new(window.fullscreen().is_some()),
-            consumed_f11: Cell::new(None),
-            last_inner_size: Cell::new(window.inner_size()),
-            min_size,
-            max_size,
-            window,
-            waker: self.waker.clone(),
-            handler: Rc::new(RefCell::new(handler)),
-            session_token,
-            capabilities: config.capabilities,
-            dev_origin: config.dev_origin,
-            initial_url,
-            initial_file_dir,
-            autostart_app_name: config.autostart_app_name,
-            autostart_args: config.autostart_args,
-            crash_dir: config.crash_dir,
-            files: RefCell::new(FileAccessRegistry::new()),
-            directory_watches: RefCell::default(),
-            document: lifecycle::DocumentLifetime::default(),
-            tray: tray.clone(),
-            presentations: config.window.presentations,
-            tray_active,
-            close_to_tray: config.window.close_to_tray && tray_active,
-            non_interactive,
-            allow_reload_shortcuts: config.allow_reload_shortcuts,
-            dark_theme: Cell::new(initial_dark),
-            window_visible: Cell::new(!config.window.start_hidden),
-            input_method: Cell::new(None),
-            #[cfg(target_os = "windows")]
-            tooltip: RefCell::new(None),
-            #[cfg(target_os = "windows")]
-            native_tooltips: config.native_tooltips,
-            animating: Cell::new(false),
-            has_painted: Cell::new(false),
-            close_in_progress: Cell::new(false),
-            close_started_at: Cell::new(None),
-            should_exit: Cell::new(false),
-            exit_requested: Cell::new(false),
-            reload_in_progress: Cell::new(false),
-            reload_requested: Cell::new(false),
-            hard_reload_requested: Cell::new(false),
-            allow_async_close: config.allow_async_close,
-            lifecycle: Lifecycle::default(),
-            primary_down: Cell::new(false),
-            pending_move: Cell::new(None),
-            ignore_move_until: Cell::new(Some(Instant::now() + PROGRAMMATIC_MOVE_GRACE)),
-            pending_captures: RefCell::new(VecDeque::new()),
-            capture_in_progress: Cell::new(false),
-            pending_session_ops: RefCell::new(VecDeque::new()),
-            pending_child_windows: RefCell::new(VecDeque::new()),
-            pending_async_tasks: RefCell::new(VecDeque::new()),
-            pending_async_bytes: Cell::new(0),
-            pending_page_events: RefCell::new(initial_page_events),
-            async_workers: AsyncWorkers::default(),
-            cached_site_data_json: RefCell::new("[]".to_owned()),
-            window_messages: Rc::new(RefCell::new(window_messaging::Broker::new())),
-            window_message_lifetime: Rc::new(()),
-            window_message_primary: true,
+            runtime: HostRuntime {
+                window,
+                waker: self.waker.clone(),
+                handler: Rc::new(RefCell::new(handler)),
+                crash_dir: config.crash_dir,
+                non_interactive,
+            },
+            security: SecurityContext {
+                session_token,
+                capabilities: config.capabilities,
+                dev_origin: config.dev_origin,
+                initial_url,
+                initial_file_dir,
+                files: RefCell::new(FileAccessRegistry::new()),
+                directory_watches: RefCell::default(),
+                document: lifecycle::DocumentLifetime::default(),
+            },
+            geometry: WindowGeometryState {
+                default_title: config.title,
+                explicit_title: RefCell::new(None),
+                last_observed_fullscreen: Cell::new(false),
+                consumed_f11: Cell::new(None),
+                last_inner_size: Cell::new(PhysicalSize::new(0, 0)),
+                min_size,
+                max_size,
+                window_visible: Cell::new(!config.window.start_hidden),
+                animating: Cell::new(false),
+                has_painted: Cell::new(false),
+                move_debounce,
+            },
+            platform: PlatformIntegration {
+                autostart_app_name: config.autostart_app_name,
+                autostart_args: config.autostart_args,
+                tray: tray.clone(),
+                presentations: config.window.presentations,
+                tray_active,
+                close_to_tray: config.window.close_to_tray && tray_active,
+                dark_theme: Cell::new(initial_dark),
+            },
+            input_ui: InputUiState {
+                allow_reload_shortcuts: config.allow_reload_shortcuts,
+                primary_down: Cell::new(false),
+                input_method: Cell::new(None),
+                #[cfg(target_os = "windows")]
+                tooltip: RefCell::new(None),
+                #[cfg(target_os = "windows")]
+                native_tooltips: config.native_tooltips,
+            },
+            lifecycle: LifecycleState {
+                allow_async_close: config.allow_async_close,
+                close_in_progress: Cell::new(false),
+                close_started_at: Cell::new(None),
+                should_exit: Cell::new(false),
+                exit_requested: Cell::new(false),
+                reload_in_progress: Cell::new(false),
+                reload_requested: Cell::new(false),
+                hard_reload_requested: Cell::new(false),
+                controller: Lifecycle::default(),
+            },
+            ipc: IpcBridgeState {
+                pending_captures: RefCell::new(VecDeque::new()),
+                capture_in_progress: Cell::new(false),
+                pending_session_ops: RefCell::new(VecDeque::new()),
+                pending_child_windows: RefCell::new(VecDeque::new()),
+                pending_async_tasks: RefCell::new(VecDeque::new()),
+                pending_async_bytes: AsyncByteBudget::default(),
+                pending_page_events: RefCell::new(initial_page_events),
+                async_workers: AsyncWorkers::default(),
+                cached_site_data_json: RefCell::new("[]".to_owned()),
+                window_messages: Rc::new(RefCell::new(window_messaging::Broker::new())),
+                window_message_lifetime: Rc::new(()),
+                window_message_primary: true,
+            },
         });
+        delegate
+            .geometry
+            .last_observed_fullscreen
+            .set(delegate.runtime.window.fullscreen().is_some());
+        delegate
+            .geometry
+            .last_inner_size
+            .set(delegate.runtime.window.inner_size());
         let webview = WebViewBuilder::new(&servo, rendering_context.clone())
             .url(config.url)
-            .hidpi_scale_factor(Scale::new(delegate.window.scale_factor() as f32))
+            .hidpi_scale_factor(Scale::new(delegate.runtime.window.scale_factor() as f32))
             .delegate(delegate.clone())
             .user_content_manager(user_content_manager.clone())
             .build();
@@ -3768,7 +4112,7 @@ impl ApplicationHandler<HostEvent> for App {
         } else {
             Theme::Light
         });
-        webview.set_focused(delegate.window.has_focus());
+        webview.set_focused(delegate.runtime.window.has_focus());
         self.state = Some(State {
             webview,
             child_windows: Vec::new(),
@@ -3815,7 +4159,7 @@ impl ApplicationHandler<HostEvent> for App {
             } => {
                 if let Some((delegate, webview)) = target_delegate_and_webview(state, target_window)
                 {
-                    delegate.capture_in_progress.set(false);
+                    delegate.ipc.capture_in_progress.set(false);
                     delegate.dispatch_page_event(webview, "capture-saved", &event_json);
                     if let Some(cid) = call_id {
                         let (ok, msg) = match reply_result {
@@ -3828,26 +4172,32 @@ impl ApplicationHandler<HostEvent> for App {
             }
             HostEvent::Tray(action) => match action {
                 TrayAction::ToggleVisible => {
-                    let next = !state.delegate.window_visible.get();
+                    let next = !state.delegate.geometry.window_visible.get();
                     state.delegate.set_window_visible(next);
                 }
                 TrayAction::ShowChips => {
                     state.delegate.set_window_visible(true);
-                    let _ = state
+                    if let Err(err) = state
                         .delegate
-                        .apply_presentation(&state.webview, Presentation::Chips);
+                        .apply_presentation(&state.webview, Presentation::Chips)
+                    {
+                        eprintln!("[tray] Failed to switch to chips presentation: {err}");
+                    }
                 }
                 TrayAction::ShowFlyout => {
                     state.delegate.set_window_visible(true);
-                    let _ = state
+                    if let Err(err) = state
                         .delegate
-                        .apply_presentation(&state.webview, Presentation::Flyout);
+                        .apply_presentation(&state.webview, Presentation::Flyout)
+                    {
+                        eprintln!("[tray] Failed to switch to flyout presentation: {err}");
+                    }
                 }
                 TrayAction::Quit => {
                     request_close(&state.webview, &state.delegate);
                 }
                 TrayAction::GlobalHotkey => {
-                    let next = !state.delegate.window_visible.get();
+                    let next = !state.delegate.geometry.window_visible.get();
                     state.delegate.set_window_visible(next);
                     state.delegate.dispatch_when_loaded(
                         &state.webview,
@@ -3857,13 +4207,16 @@ impl ApplicationHandler<HostEvent> for App {
                 }
                 TrayAction::ThemeChanged(dark) => {
                     if let Some(dark) = dark.or_else(platform_services::detect_system_dark_mode)
-                        && dark != state.delegate.dark_theme.get()
+                        && dark != state.delegate.platform.dark_theme.get()
                     {
                         let theme = if dark { Theme::Dark } else { Theme::Light };
                         let theme_json = if dark { "\"dark\"" } else { "\"light\"" };
                         let update = |delegate: &Delegate, webview: &WebView| {
-                            delegate.dark_theme.set(dark);
-                            platform_services::apply_dwm_dark_mode(hwnd_of(&delegate.window), dark);
+                            delegate.platform.dark_theme.set(dark);
+                            platform_services::apply_dwm_dark_mode(
+                                hwnd_of(&delegate.runtime.window),
+                                dark,
+                            );
                             webview.notify_theme_change(theme);
                             delegate.dispatch_when_loaded(
                                 webview,
@@ -3917,19 +4270,28 @@ impl ApplicationHandler<HostEvent> for App {
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         if let Some(state) = &self.state
             && matches!(cause, StartCause::ResumeTimeReached { .. })
-            && (state.delegate.animating.get()
+            && (state.delegate.geometry.animating.get()
                 || state
                     .child_windows
                     .iter()
-                    .any(|c| c.delegate.animating.get()))
+                    .any(|c| c.delegate.geometry.animating.get()))
         {
             state.servo.spin_event_loop();
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let (Some(runner), Some(state)) = (&mut self.self_test, &mut self.state) {
-            runner.advance(state);
+        if let (Some(automation), Some(state)) = (&mut self.automation, &mut self.state) {
+            let mut ctx = AutomationContext {
+                webview: &state.webview,
+                servo: &state.servo,
+                delegate: &state.delegate,
+                mouse_position: &mut state.mouse_position,
+                eval_result: &self.automation_eval,
+                eval_pending: &mut self.automation_eval_pending,
+                wake_until: &mut self.automation_wake_until,
+            };
+            automation.tick(&mut ctx);
         }
         if let (Some(job), Some(state)) = (&mut self.screenshot_job, &mut self.state) {
             job.advance(state);
@@ -3954,11 +4316,11 @@ impl ApplicationHandler<HostEvent> for App {
         // Interactive PNG or PDF capture queued by `Draconium.window.{capturePng,exportPdf}` or `window.print()`.
         // Session & storage management operations (`SiteDataManager` / `NetworkManager`).
         if let Some(state) = &self.state {
-            let has_capture_or_session = !state.delegate.pending_captures.borrow().is_empty()
-                || !state.delegate.pending_session_ops.borrow().is_empty()
+            let has_capture_or_session = !state.delegate.ipc.pending_captures.borrow().is_empty()
+                || !state.delegate.ipc.pending_session_ops.borrow().is_empty()
                 || state.child_windows.iter().any(|c| {
-                    !c.delegate.pending_captures.borrow().is_empty()
-                        || !c.delegate.pending_session_ops.borrow().is_empty()
+                    !c.delegate.ipc.pending_captures.borrow().is_empty()
+                        || !c.delegate.ipc.pending_session_ops.borrow().is_empty()
                 });
             if has_capture_or_session {
                 let mut targets: Vec<(Rc<Delegate>, WebView)> =
@@ -3969,10 +4331,10 @@ impl ApplicationHandler<HostEvent> for App {
                 }
                 let mut ran_capture = false;
                 for (delegate, webview) in &targets {
-                    if delegate.capture_in_progress.get() {
+                    if delegate.ipc.capture_in_progress.get() {
                         continue;
                     }
-                    let pending = delegate.pending_captures.borrow_mut().pop_front();
+                    let pending = delegate.ipc.pending_captures.borrow_mut().pop_front();
                     if let Some(pending) = pending {
                         ran_capture |= start_capture(delegate, webview, pending);
                     }
@@ -3983,8 +4345,8 @@ impl ApplicationHandler<HostEvent> for App {
 
                 let mut ran_session_op = false;
                 for (delegate, _) in &targets {
-                    let target_window = delegate.window.id();
-                    while let Some(op) = delegate.pending_session_ops.borrow_mut().pop_front() {
+                    let target_window = delegate.runtime.window.id();
+                    while let Some(op) = delegate.ipc.pending_session_ops.borrow_mut().pop_front() {
                         ran_session_op = true;
                         match op {
                             PendingSessionOp::ListSiteData { call_id } => {
@@ -3993,10 +4355,10 @@ impl ApplicationHandler<HostEvent> for App {
                                     .site_data_manager()
                                     .site_data(StorageType::all());
                                 let json = format_site_data_json(&entries);
-                                *delegate.cached_site_data_json.borrow_mut() = json.clone();
+                                *delegate.ipc.cached_site_data_json.borrow_mut() = json.clone();
                                 if let Some(cid) = call_id {
                                     send_async_reply(
-                                        &delegate.waker,
+                                        &delegate.runtime.waker,
                                         target_window,
                                         cid,
                                         true,
@@ -4017,10 +4379,10 @@ impl ApplicationHandler<HostEvent> for App {
                                     .servo
                                     .site_data_manager()
                                     .clear_site_data(&name_refs, StorageType::all());
-                                *delegate.cached_site_data_json.borrow_mut() = "[]".to_owned();
+                                *delegate.ipc.cached_site_data_json.borrow_mut() = "[]".to_owned();
                                 if let Some(cid) = call_id {
                                     send_async_reply(
-                                        &delegate.waker,
+                                        &delegate.runtime.waker,
                                         target_window,
                                         cid,
                                         true,
@@ -4040,7 +4402,7 @@ impl ApplicationHandler<HostEvent> for App {
                                 }
                                 if let Some(cid) = call_id {
                                     send_async_reply(
-                                        &delegate.waker,
+                                        &delegate.runtime.waker,
                                         target_window,
                                         cid,
                                         true,
@@ -4053,7 +4415,7 @@ impl ApplicationHandler<HostEvent> for App {
                                 state.servo.network_manager().clear_cache();
                                 if let Some(cid) = call_id {
                                     send_async_reply(
-                                        &delegate.waker,
+                                        &delegate.runtime.waker,
                                         target_window,
                                         cid,
                                         true,
@@ -4079,6 +4441,7 @@ impl ApplicationHandler<HostEvent> for App {
             loop {
                 let next_req = state
                     .delegate
+                    .ipc
                     .pending_child_windows
                     .borrow_mut()
                     .pop_front();
@@ -4089,17 +4452,19 @@ impl ApplicationHandler<HostEvent> for App {
                 spawned = true;
             }
             if spawned {
-                let _ = state.rendering_context.make_current();
+                if let Err(err) = state.rendering_context.make_current() {
+                    eprintln!("[render] Failed to activate rendering context: {err:?}");
+                }
                 state.servo.spin_event_loop();
             }
         }
         // Execute queued non-blocking async IPC tasks (`Draconium.invokeAsync` and `*Async`).
         if let Some(state) = &self.state {
-            let has_async = !state.delegate.pending_async_tasks.borrow().is_empty()
+            let has_async = !state.delegate.ipc.pending_async_tasks.borrow().is_empty()
                 || state
                     .child_windows
                     .iter()
-                    .any(|c| !c.delegate.pending_async_tasks.borrow().is_empty());
+                    .any(|c| !c.delegate.ipc.pending_async_tasks.borrow().is_empty());
             if has_async {
                 let mut targets: Vec<(Rc<Delegate>, WebView)> =
                     Vec::with_capacity(1 + state.child_windows.len());
@@ -4109,12 +4474,12 @@ impl ApplicationHandler<HostEvent> for App {
                 }
                 let mut ran_async = false;
                 for (delegate, webview) in &targets {
-                    let tasks = std::mem::take(&mut *delegate.pending_async_tasks.borrow_mut());
-                    delegate.pending_async_bytes.set(0);
-                    let document = delegate.document.lease();
+                    let tasks = std::mem::take(&mut *delegate.ipc.pending_async_tasks.borrow_mut());
+                    delegate.ipc.pending_async_bytes.clear();
+                    let document = delegate.security.document.lease();
                     for task in tasks {
                         if !document.is_current()
-                            || delegate.should_exit.get()
+                            || delegate.lifecycle.should_exit.get()
                             || !delegate.is_active_page_origin(webview)
                         {
                             break;
@@ -4127,6 +4492,7 @@ impl ApplicationHandler<HostEvent> for App {
                                 payload,
                             } => {
                                 let res = delegate
+                                    .runtime
                                     .handler
                                     .borrow_mut()
                                     .handle_request(&command, &payload);
@@ -4173,14 +4539,19 @@ impl ApplicationHandler<HostEvent> for App {
         if let Some(state) = &mut self.state
             && state.background_polling
             && state.webview.load_status() == LoadStatus::Complete
-            && !state.delegate.should_exit.get()
+            && !state.delegate.lifecycle.should_exit.get()
             && Instant::now() >= state.next_bg_poll
         {
             state.next_bg_poll = Instant::now() + BACKGROUND_POLL_INTERVAL;
-            let pushed = state.delegate.handler.borrow_mut().poll_background_event();
+            let pushed = state
+                .delegate
+                .runtime
+                .handler
+                .borrow_mut()
+                .poll_background_event();
             if let Some((event_name, json_payload)) = pushed {
                 state.webview.evaluate_javascript(
-                    bridge::dispatch_script(event_name, &json_payload),
+                    bridge::dispatch_script(event_name.as_ref(), &json_payload),
                     |_| {},
                 );
                 state.servo.spin_event_loop();
@@ -4189,11 +4560,13 @@ impl ApplicationHandler<HostEvent> for App {
         // A page-issued `dn-window:close` runs the same close flow as the
         // window's close button (including the before-close hook).
         if let Some(state) = &self.state {
-            if state.delegate.allow_async_close {
+            if state.delegate.lifecycle.allow_async_close {
                 handle_async_lifecycle(state);
             } else {
-                if state.delegate.exit_requested.get() && !state.delegate.close_in_progress.get() {
-                    state.delegate.exit_requested.set(false);
+                if state.delegate.lifecycle.exit_requested.get()
+                    && !state.delegate.lifecycle.close_in_progress.get()
+                {
+                    state.delegate.lifecycle.exit_requested.set(false);
                     request_close(&state.webview, &state.delegate);
                 }
                 // Process bridge and keyboard reloads for the originating WebView.
@@ -4208,8 +4581,8 @@ impl ApplicationHandler<HostEvent> for App {
             && !state.child_windows.is_empty()
         {
             state.child_windows.retain(|child| {
-                let exiting =
-                    child.delegate.should_exit.get() || child.delegate.exit_requested.get();
+                let exiting = child.delegate.lifecycle.should_exit.get()
+                    || child.delegate.lifecycle.exit_requested.get();
                 if exiting {
                     child.delegate.revoke_document_access();
                 }
@@ -4223,32 +4596,33 @@ impl ApplicationHandler<HostEvent> for App {
         // Drive Servo while waiting for the JS before-close hook. A timeout needs
         // an explicit user decision before discarding any unsaved changes.
         if let Some(state) = &self.state
-            && state.delegate.close_in_progress.get()
+            && state.delegate.lifecycle.close_in_progress.get()
         {
             state.servo.spin_event_loop();
-            if !state.delegate.should_exit.get()
+            if !state.delegate.lifecycle.should_exit.get()
                 && state
                     .delegate
+                    .lifecycle
                     .close_started_at
                     .get()
                     .is_some_and(|started| close_timed_out(started, Instant::now()))
             {
-                state.delegate.close_in_progress.set(false);
-                state.delegate.close_started_at.set(None);
+                state.delegate.lifecycle.close_in_progress.set(false);
+                state.delegate.lifecycle.close_started_at.set(None);
                 if embedder_ui::show_confirm(
-                    hwnd_of(&state.delegate.window),
-                    &state.delegate.default_title,
+                    hwnd_of(&state.delegate.runtime.window),
+                    &state.delegate.geometry.default_title,
                     "The page did not respond to the close request. Close anyway?",
-                    state.delegate.non_interactive,
+                    state.delegate.runtime.non_interactive,
                 ) {
-                    state.delegate.should_exit.set(true);
+                    state.delegate.lifecycle.should_exit.set(true);
                 }
             }
         }
         if self
             .state
             .as_ref()
-            .is_some_and(|state| state.delegate.should_exit.get())
+            .is_some_and(|state| state.delegate.lifecycle.should_exit.get())
         {
             if let Some(state) = &self.state {
                 state.delegate.revoke_document_access();
@@ -4256,20 +4630,27 @@ impl ApplicationHandler<HostEvent> for App {
                     child.delegate.revoke_document_access();
                 }
             }
-            if let (Some(runner), Some(state)) = (&mut self.self_test, &mut self.state)
-                && runner.kind == SelfTestKind::Workspace
-            {
-                runner.advance(state);
+            if let (Some(automation), Some(state)) = (&mut self.automation, &mut self.state) {
+                let mut ctx = AutomationContext {
+                    webview: &state.webview,
+                    servo: &state.servo,
+                    delegate: &state.delegate,
+                    mouse_position: &mut state.mouse_position,
+                    eval_result: &self.automation_eval,
+                    eval_pending: &mut self.automation_eval_pending,
+                    wake_until: &mut self.automation_wake_until,
+                };
+                automation.tick(&mut ctx);
             }
             event_loop.exit();
             return;
         }
         let animating = self.state.as_ref().is_some_and(|state| {
-            state.delegate.animating.get()
+            state.delegate.geometry.animating.get()
                 || state
                     .child_windows
                     .iter()
-                    .any(|c| c.delegate.animating.get())
+                    .any(|c| c.delegate.geometry.animating.get())
         });
         let mut deadline = if animating {
             Some(Instant::now() + Duration::from_millis(16))
@@ -4285,32 +4666,32 @@ impl ApplicationHandler<HostEvent> for App {
         // Wake up when a pending move position becomes due to save, even if
         // nothing else stirs the event loop after the drag ends.
         if let Some(state) = &self.state
-            && let Some((_, moved_at)) = state.delegate.pending_move.get()
+            && let Some(due) = state.delegate.geometry.move_debounce.next_due()
         {
-            let due = moved_at + MOVE_SAVE_QUIET;
             deadline = Some(deadline.map_or(due, |d| d.min(due)));
         }
         if let Some(state) = &self.state
-            && (state.delegate.close_in_progress.get()
-                || state.delegate.lifecycle.current().is_some()
+            && (state.delegate.lifecycle.close_in_progress.get()
+                || state.delegate.lifecycle.controller.current().is_some()
                 || state
                     .child_windows
                     .iter()
-                    .any(|child| child.delegate.lifecycle.current().is_some()))
+                    .any(|child| child.delegate.lifecycle.controller.current().is_some()))
         {
             let now = Instant::now();
-            let close_wake = if state.delegate.allow_async_close {
+            let close_wake = if state.delegate.lifecycle.allow_async_close {
                 now + lifecycle::POLL_INTERVAL
             } else {
                 close_poll_deadline(now)
             };
             deadline = Some(deadline.map_or(close_wake, |d| d.min(close_wake)));
         }
-        if let Some(runner) = &self.self_test {
-            let test_wake = runner
-                .wait_until
+        if self.automation.is_some() {
+            let auto_wake = self
+                .automation_wake_until
+                .take()
                 .unwrap_or_else(|| Instant::now() + Duration::from_millis(25));
-            deadline = Some(deadline.map_or(test_wake, |d| d.min(test_wake)));
+            deadline = Some(deadline.map_or(auto_wake, |d| d.min(auto_wake)));
         }
         if let Some(job) = &self.screenshot_job {
             let shot_wake = job
@@ -4328,7 +4709,7 @@ impl ApplicationHandler<HostEvent> for App {
         let Some(state) = &mut self.state else {
             return;
         };
-        if window_id != state.delegate.window.id() {
+        if window_id != state.delegate.runtime.window.id() {
             if let Some(idx) = state
                 .child_windows
                 .iter()
@@ -4341,7 +4722,7 @@ impl ApplicationHandler<HostEvent> for App {
                 match event {
                     WindowEvent::CloseRequested => {
                         let child = &state.child_windows[idx];
-                        if child.delegate.allow_async_close {
+                        if child.delegate.lifecycle.allow_async_close {
                             request_close(&child.webview, &child.delegate);
                         } else {
                             child.delegate.revoke_document_access();
@@ -4350,7 +4731,9 @@ impl ApplicationHandler<HostEvent> for App {
                     }
                     WindowEvent::RedrawRequested => {
                         let child = &state.child_windows[idx];
-                        let _ = child.rendering_context.make_current();
+                        if let Err(err) = child.rendering_context.make_current() {
+                            eprintln!("[render] Failed to activate child window context: {err:?}");
+                        }
                         child
                             .delegate
                             .paint_frame(&child.webview, &child.rendering_context);
@@ -4376,8 +4759,8 @@ impl ApplicationHandler<HostEvent> for App {
                         child
                             .webview
                             .set_hidpi_scale_factor(Scale::new(scale_factor as f32));
-                        let size = child.delegate.window.inner_size();
-                        child.delegate.last_inner_size.set(size);
+                        let size = child.delegate.runtime.window.inner_size();
+                        child.delegate.geometry.last_inner_size.set(size);
                         child.webview.resize(size);
                     }
                     WindowEvent::Focused(focused) => {
@@ -4386,7 +4769,7 @@ impl ApplicationHandler<HostEvent> for App {
                         if !focused {
                             child.modifiers = ModifiersState::empty();
                             child.composing = false;
-                            child.delegate.primary_down.set(false);
+                            child.delegate.input_ui.primary_down.set(false);
                         }
                     }
                     WindowEvent::CursorMoved { position, .. } => {
@@ -4414,6 +4797,7 @@ impl ApplicationHandler<HostEvent> for App {
                         if button == winit::event::MouseButton::Left {
                             child
                                 .delegate
+                                .input_ui
                                 .primary_down
                                 .set(key == ElementState::Pressed);
                         }
@@ -4530,14 +4914,16 @@ impl ApplicationHandler<HostEvent> for App {
         let webview = &state.webview;
         match event {
             WindowEvent::CloseRequested => {
-                if state.delegate.close_to_tray {
+                if state.delegate.platform.close_to_tray {
                     state.delegate.set_window_visible(false);
                 } else {
                     request_close(webview, &state.delegate);
                 }
             }
             WindowEvent::RedrawRequested => {
-                let _ = state.rendering_context.make_current();
+                if let Err(err) = state.rendering_context.make_current() {
+                    eprintln!("[render] Failed to activate rendering context: {err:?}");
+                }
                 state
                     .delegate
                     .paint_frame(webview, &state.rendering_context);
@@ -4561,20 +4947,20 @@ impl ApplicationHandler<HostEvent> for App {
                 // Position persistence (Milestone A): ignore OS minimize
                 // sentinel coordinates (e.g. Windows `-32000, -32000`),
                 // off-screen moves, and programmatic placement bursts.
-                if state.delegate.window.is_minimized() == Some(true) {
+                if state.delegate.runtime.window.is_minimized() == Some(true) {
                     return;
                 }
                 if state
                     .delegate
-                    .ignore_move_until
-                    .get()
-                    .is_some_and(|until| Instant::now() < until)
+                    .geometry
+                    .move_debounce
+                    .is_suppressed(Instant::now())
                 {
                     return;
                 }
-                let size = state.delegate.window.outer_size();
+                let size = state.delegate.runtime.window.outer_size();
                 if !physical_rect_visible(
-                    &state.delegate.window,
+                    &state.delegate.runtime.window,
                     position.x,
                     position.y,
                     size.width,
@@ -4585,18 +4971,19 @@ impl ApplicationHandler<HostEvent> for App {
                 let logical = window_state::physical_to_logical_position(
                     position.x,
                     position.y,
-                    state.delegate.window.scale_factor(),
+                    state.delegate.runtime.window.scale_factor(),
                 );
                 state
                     .delegate
-                    .pending_move
-                    .set(Some((logical, Instant::now())));
+                    .geometry
+                    .move_debounce
+                    .record((logical.x, logical.y), Instant::now());
                 spin_now = false;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 webview.set_hidpi_scale_factor(Scale::new(scale_factor as f32));
-                let size = state.delegate.window.inner_size();
-                state.delegate.last_inner_size.set(size);
+                let size = state.delegate.runtime.window.inner_size();
+                state.delegate.geometry.last_inner_size.set(size);
                 webview.resize(size);
             }
             WindowEvent::Focused(focused) => {
@@ -4604,7 +4991,7 @@ impl ApplicationHandler<HostEvent> for App {
                 if !focused {
                     state.modifiers = ModifiersState::empty();
                     state.composing = false;
-                    state.delegate.primary_down.set(false);
+                    state.delegate.input_ui.primary_down.set(false);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -4626,6 +5013,7 @@ impl ApplicationHandler<HostEvent> for App {
                 if button == winit::event::MouseButton::Left {
                     state
                         .delegate
+                        .input_ui
                         .primary_down
                         .set(key == ElementState::Pressed);
                 }
@@ -4779,6 +5167,7 @@ impl EventLoopWaker for Waker {
     }
 
     fn wake(&self) {
+        // Best-effort wake; the event loop may already have exited.
         let _ = self.0.send_event(HostEvent::Wake);
     }
 }
@@ -4814,7 +5203,7 @@ impl ScreenshotJob {
                 match outcome {
                     Ok(summary) => {
                         println!("{summary}");
-                        state.delegate.should_exit.set(true);
+                        state.delegate.lifecycle.should_exit.set(true);
                     }
                     Err(err) => {
                         eprintln!("SCREENSHOT_FAILED: {err}");
@@ -4824,7 +5213,8 @@ impl ScreenshotJob {
             }
             return;
         }
-        if state.webview.load_status() != LoadStatus::Complete || !state.delegate.has_painted.get()
+        if state.webview.load_status() != LoadStatus::Complete
+            || !state.delegate.geometry.has_painted.get()
         {
             return;
         }
@@ -4843,28 +5233,37 @@ impl ScreenshotJob {
         self.in_flight = true;
         let path = self.path.clone();
         let slot = self.result.clone();
-        let waker = state.delegate.waker.clone();
+        let waker = state.delegate.runtime.waker.clone();
         state.webview.take_screenshot(None, move |capture| {
             let outcome = match capture {
                 Ok(image) => {
                     let report =
                         embedder_ui::analyze_rgba_image(image.width(), image.height(), image.as_raw());
-                    if let Some(parent) = path.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    match image.save(&path) {
-                        Ok(()) => Ok(format!(
-                            "SCREENSHOT_OK width={} height={} sampled_pixels={} distinct_colors={} non_blank={} path={}",
-                            report.width,
-                            report.height,
-                            report.sampled_pixels,
-                            report.distinct_colors,
-                            report.non_blank,
-                            path.display()
-                        )),
-                        Err(err) => Err(format!("PNG save failed ({}): {err}", path.display())),
+                    let dir_ready = match path.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => {
+                            std::fs::create_dir_all(parent).map_err(|err| {
+                                format!(
+                                    "PNG directory creation failed ({}): {err}",
+                                    parent.display()
+                                )
+                            })
+                        }
+                        _ => Ok(()),
+                    };
+                    match dir_ready {
+                        Ok(()) => match image.save(&path) {
+                            Ok(()) => Ok(format!(
+                                "SCREENSHOT_OK width={} height={} sampled_pixels={} distinct_colors={} non_blank={} path={}",
+                                report.width,
+                                report.height,
+                                report.sampled_pixels,
+                                report.distinct_colors,
+                                report.non_blank,
+                                path.display()
+                            )),
+                            Err(err) => Err(format!("PNG save failed ({}): {err}", path.display())),
+                        },
+                        Err(err) => Err(err),
                     }
                 }
                 Err(err) => Err(format!("capture failed: {err:?}")),
@@ -4873,426 +5272,6 @@ impl ScreenshotJob {
             waker.wake();
         });
         state.servo.spin_event_loop();
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SelfTestKind {
-    Scroll,
-    Workspace,
-    WorkspaceReload,
-    Starter,
-}
-
-struct SelfTestRunner {
-    kind: SelfTestKind,
-    phase: usize,
-    started_at: Instant,
-    wait_until: Option<Instant>,
-    eval_pending: bool,
-    eval_result: Rc<RefCell<Option<Result<JSValue, String>>>>,
-    scroll_samples: Vec<f64>,
-    bench_summary: String,
-}
-
-impl SelfTestRunner {
-    fn new(name: &str) -> Self {
-        let kind = match name {
-            "scroll" => SelfTestKind::Scroll,
-            "workspace" => SelfTestKind::Workspace,
-            "workspace-reload" => SelfTestKind::WorkspaceReload,
-            "starter" => SelfTestKind::Starter,
-            other => {
-                eprintln!("Unknown --self-test mode: {other}");
-                std::process::exit(2);
-            }
-        };
-        Self {
-            kind,
-            phase: 0,
-            started_at: Instant::now(),
-            wait_until: None,
-            eval_pending: false,
-            eval_result: Rc::new(RefCell::new(None)),
-            scroll_samples: Vec::new(),
-            bench_summary: String::new(),
-        }
-    }
-
-    fn fail(&self, message: &str) -> ! {
-        eprintln!("SELF_TEST_FAILED: {message}");
-        std::process::exit(1);
-    }
-
-    fn start_eval(&mut self, state: &State, script: &str) {
-        self.eval_pending = true;
-        *self.eval_result.borrow_mut() = None;
-        let slot = self.eval_result.clone();
-        let waker = state.delegate.waker.clone();
-        state.webview.evaluate_javascript(script, move |res| {
-            *slot.borrow_mut() = Some(res.map_err(|err| format!("{err:?}")));
-            waker.wake();
-        });
-        state.servo.spin_event_loop();
-    }
-
-    fn take_eval(&mut self) -> Option<JSValue> {
-        if !self.eval_pending {
-            return None;
-        }
-        let result = self.eval_result.borrow_mut().take()?;
-        self.eval_pending = false;
-        match result {
-            Ok(value) => Some(value),
-            Err(err) => self.fail(&format!("JS evaluation failed: {err}")),
-        }
-    }
-
-    fn send_wheel(&self, state: &mut State, x: f64, y: f64) {
-        let point = DevicePoint::new(300.0, 300.0);
-        state.mouse_position = point;
-        state
-            .webview
-            .notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point.into())));
-        state
-            .webview
-            .notify_input_event(InputEvent::Wheel(WheelEvent::new(
-                WheelDelta {
-                    x,
-                    y,
-                    z: 0.0,
-                    mode: WheelMode::DeltaLine,
-                },
-                point.into(),
-                servo::Modifiers::empty(),
-            )));
-        state.servo.spin_event_loop();
-    }
-
-    fn advance(&mut self, state: &mut State) {
-        let now = Instant::now();
-        if now.duration_since(self.started_at) > SELF_TEST_TIMEOUT {
-            self.fail(&format!("timed out at phase {}", self.phase));
-        }
-        if self.phase == 0 {
-            if state.webview.load_status() == LoadStatus::Complete
-                && state.delegate.has_painted.get()
-            {
-                self.wait_until = Some(now + Duration::from_millis(200));
-                self.phase = 1;
-            }
-            return;
-        }
-        if let Some(deadline) = self.wait_until {
-            let wake_for_exit =
-                self.kind == SelfTestKind::Workspace && state.delegate.should_exit.get();
-            if now < deadline && !wake_for_exit {
-                return;
-            }
-            self.wait_until = None;
-        }
-        match self.kind {
-            SelfTestKind::Scroll => self.advance_scroll(state, now),
-            SelfTestKind::Workspace => self.advance_workspace(state, now),
-            SelfTestKind::WorkspaceReload => self.advance_workspace_reload(state),
-            SelfTestKind::Starter => self.advance_starter(state, now),
-        }
-    }
-
-    fn advance_scroll(&mut self, state: &mut State, now: Instant) {
-        match self.phase {
-            1 => {
-                self.send_wheel(state, 0.0, -1.0);
-                self.wait_until = Some(now + Duration::from_millis(600));
-                self.phase = 2;
-            }
-            2 => {
-                self.start_eval(state, "window.scrollY");
-                self.phase = 3;
-            }
-            3 => {
-                let Some(value) = self.take_eval() else {
-                    return;
-                };
-                let JSValue::Number(y1) = value else {
-                    self.fail(&format!("unexpected scrollY type: {value:?}"));
-                };
-                self.scroll_samples.push(y1);
-                self.send_wheel(state, 0.0, -1.0);
-                self.wait_until = Some(now + Duration::from_millis(20));
-                self.phase = 4;
-            }
-            4 => {
-                self.send_wheel(state, 0.0, -1.0);
-                self.wait_until = Some(now + Duration::from_millis(600));
-                self.phase = 5;
-            }
-            5 => {
-                self.start_eval(state, "window.scrollY");
-                self.phase = 6;
-            }
-            6 => {
-                let Some(value) = self.take_eval() else {
-                    return;
-                };
-                let JSValue::Number(y2) = value else {
-                    self.fail(&format!("unexpected scrollY type: {value:?}"));
-                };
-                self.scroll_samples.push(y2);
-                self.send_wheel(state, 0.0, 1.0);
-                self.wait_until = Some(now + Duration::from_millis(600));
-                self.phase = 7;
-            }
-            7 => {
-                self.start_eval(state, "window.scrollY");
-                self.phase = 8;
-            }
-            8 => {
-                let Some(value) = self.take_eval() else {
-                    return;
-                };
-                let JSValue::Number(y3) = value else {
-                    self.fail(&format!("unexpected scrollY type: {value:?}"));
-                };
-                self.scroll_samples.push(y3);
-                let [y1, y2, y3] = [
-                    self.scroll_samples[0],
-                    self.scroll_samples[1],
-                    self.scroll_samples[2],
-                ];
-                if (y1 - 40.0).abs() < 0.01 && (y2 - 120.0).abs() < 0.01 && (y3 - 80.0).abs() < 0.01
-                {
-                    println!("SCROLL_SELF_TEST_OK y1={y1} y2={y2} y3={y3}");
-                    state.delegate.should_exit.set(true);
-                } else {
-                    self.fail(&format!("scroll mismatch y1={y1} y2={y2} y3={y3}"));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn advance_workspace(&mut self, state: &mut State, now: Instant) {
-        match self.phase {
-            1 => {
-                self.start_eval(
-                    state,
-                    "(() => { \
-                        if (!window.Draconium || !Object.isFrozen(window.Draconium) || !Object.isFrozen(window.Draconium.clipboard) || !Object.isFrozen(window.Draconium.session) || !Object.isFrozen(window.Draconium.autostart)) { \
-                            return 'BAD:preload bridge or namespaces not frozen'; \
-                        } \
-                        const deniedCmd = window.Draconium.invoke('echo', 'forbidden'); \
-                        if (deniedCmd.ok) { return 'BAD:unauthorized app command allowed'; } \
-                        const deniedProto = window.Draconium.protocolClient.register('dn-folio'); \
-                        if (deniedProto.ok) { return 'BAD:protocolClient allowed when disabled'; } \
-                        const forged = window.prompt('dn-window:close', ''); \
-                        if (!String(forged).startsWith('err:')) { return 'BAD:forged prompt allowed'; } \
-                        const forgedFile = window.Draconium.files.readText('dnfile-forged'); \
-                        if (forgedFile.ok) { return 'BAD:forged file token allowed'; } \
-                        const badExt = window.Draconium.window.openExternal('file:///C:/Windows/cmd.exe'); \
-                        if (badExt.ok) { return 'BAD:file external URL allowed'; } \
-                        const hideRes = window.Draconium.window.hide(); \
-                        if (hideRes.ok) { return 'BAD:hide succeeded without tray'; } \
-                        const themeRes = window.Draconium.window.getTheme(); \
-                        if (!themeRes.ok || (themeRes.data !== 'dark' && themeRes.data !== 'light')) { return 'BAD:getTheme failed'; } \
-                        const platRes = window.Draconium.window.getPlatform(); \
-                        if (!platRes.ok || !platRes.data || typeof platRes.data.os !== 'string' || typeof platRes.data.nativeDialogs !== 'boolean' || typeof platRes.data.mediaGstreamer !== 'boolean') { return 'BAD:getPlatform failed'; } \
-                        const maxRes = window.Draconium.window.isMaximized(); \
-                        if (!maxRes.ok) { return 'BAD:isMaximized failed'; } \
-                        const titleRes = window.Draconium.window.setTitle('Draconium Folio Self-Test'); \
-                        if (!titleRes.ok) { return 'BAD:setTitle failed'; } \
-                        const boundsRes = window.Draconium.window.getBounds(); \
-                        if (!boundsRes.ok || typeof boundsRes.data.width !== 'number' || boundsRes.data.width <= 0 || typeof boundsRes.data.fullscreen !== 'boolean') { return 'BAD:getBounds failed'; } \
-                        const fullscreenRes = window.Draconium.window.isFullscreen(); \
-                        if (!fullscreenRes.ok || (fullscreenRes.data !== 'true' && fullscreenRes.data !== 'false')) { return 'BAD:isFullscreen failed'; } \
-                        const canBackRes = window.Draconium.window.canGoBack(); \
-                        const canForwardRes = window.Draconium.window.canGoForward(); \
-                        if (!canBackRes.ok || !canForwardRes.ok) { return 'BAD:history state failed'; } \
-                        const zIn = window.Draconium.window.zoomIn(); \
-                        const zReset = window.Draconium.window.zoomReset(); \
-                        if (!zIn.ok || !zReset.ok) { return 'BAD:zoom failed'; } \
-                        const pop = document.getElementById('export-popover'); \
-                        if (!pop) { return 'BAD:export-popover missing'; } \
-                        pop.showPopover(); \
-                        const popOpened = pop.matches(':popover-open') && getComputedStyle(pop).display !== 'none'; \
-                        pop.hidePopover(); \
-                        if (!popOpened || pop.matches(':popover-open')) { return 'BAD:native popover failed'; } \
-                        const noteItems = document.querySelectorAll('#note-list .note-item').length; \
-                        if (noteItems < 3) { return 'BAD:expected 3 seeded notes, got ' + noteItems; } \
-                        const area = document.getElementById('editor-textarea'); \
-                        const title = document.getElementById('input-title'); \
-                        title.value = 'Folio Verification'; \
-                        title.dispatchEvent(new Event('input', { bubbles: true })); \
-                        area.value = '# 日本語テスト\\n\\n2行目😀\\n\\n| prose\\n\\n>\\tquote\\n\\n| A |\\n| --- |\\n| B |'; \
-                        area.dispatchEvent(new Event('input', { bubbles: true })); \
-                        window.__draconiumAsyncList = null; \
-                        window.Draconium.invokeAsync('list_notes', '{}').then(r => { window.__draconiumAsyncList = r; }); \
-                        window.__folioBenchResult = null; \
-                        if (typeof window.__folioRunBenchmark !== 'function') { return 'BAD:benchmark harness missing'; } \
-                        window.__folioRunBenchmark(12).then(r => { window.__folioBenchResult = r; }); \
-                        return 'STEP1:notes=' + noteItems; \
-                    })()",
-                );
-                self.phase = 2;
-            }
-            2 => {
-                let Some(value) = self.take_eval() else {
-                    return;
-                };
-                let JSValue::String(summary) = value else {
-                    self.fail(&format!("unexpected workspace phase 1: {value:?}"));
-                };
-                if !summary.starts_with("STEP1:") {
-                    self.fail(&format!("workspace phase 1 failed: {summary}"));
-                }
-                self.wait_until = Some(now + Duration::from_millis(320));
-                self.phase = 3;
-            }
-            3 => {
-                self.start_eval(
-                    state,
-                    "(() => { \
-                        if (!window.__folioBenchResult || !window.__draconiumAsyncList) { return 'PENDING'; } \
-                        if (!window.__draconiumAsyncList.ok) { return 'BAD:invokeAsync failed'; } \
-                        const preview = document.getElementById('preview-prose'); \
-                        const previewH1 = preview.querySelector('h1'); \
-                        if (!previewH1 || previewH1.textContent !== '日本語テスト') { return 'PENDING'; } \
-                        const hasPipeParagraph = Array.from(preview.querySelectorAll('p')).some(p => p.textContent === '| prose'); \
-                        if (!hasPipeParagraph || preview.querySelector('blockquote')?.textContent !== 'quote' || !preview.querySelector('table')) { \
-                            return 'BAD:markdown paragraph, quote, or table missing'; \
-                        } \
-                        const r = window.__folioBenchResult; \
-                        if (r.frames !== 12 || r.domNodes < 40) { return 'BAD_BENCH:' + JSON.stringify(r); } \
-                        return 'OK:fps=' + r.fps + '|avg_ms=' + r.avgFrameMs + '|p95_ms=' + r.p95FrameMs + '|dom_nodes=' + r.domNodes; \
-                    })()",
-                );
-                self.phase = 4;
-            }
-            4 => {
-                let Some(value) = self.take_eval() else {
-                    return;
-                };
-                let JSValue::String(summary) = value else {
-                    self.fail(&format!("unexpected workspace phase 4: {value:?}"));
-                };
-                if summary == "PENDING" {
-                    self.wait_until = Some(now + Duration::from_millis(120));
-                    self.phase = 3;
-                    return;
-                }
-                let Some(rest) = summary.strip_prefix("OK:") else {
-                    self.fail(&format!("workspace benchmark failed: {summary}"));
-                };
-                self.bench_summary = rest.to_owned();
-                request_close(&state.webview, &state.delegate);
-                state.servo.spin_event_loop();
-                self.phase = 5;
-            }
-            5 => {
-                if state.delegate.should_exit.get() {
-                    println!("WORKSPACE_SELF_TEST_OK {}", self.bench_summary);
-                    self.phase = 99;
-                } else if !state.delegate.close_in_progress.get() {
-                    self.fail("close was prevented during workspace flush");
-                } else {
-                    self.wait_until = Some(now + Duration::from_millis(20));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn advance_workspace_reload(&mut self, state: &mut State) {
-        match self.phase {
-            1 => {
-                self.start_eval(
-                    state,
-                    "(() => { \
-                        const t = document.getElementById('input-title').value; \
-                        const v = document.getElementById('editor-textarea').value; \
-                        return (t === 'Folio Verification' && v.includes('日本語テスト') && v.includes('2行目😀')) \
-                            ? 'OK:' + t \
-                            : 'BAD:' + JSON.stringify({ t, v }); \
-                    })()",
-                );
-                self.phase = 2;
-            }
-            2 => {
-                let Some(value) = self.take_eval() else {
-                    return;
-                };
-                let JSValue::String(res) = value else {
-                    self.fail(&format!("unexpected workspace-reload value: {value:?}"));
-                };
-                if let Some(rest) = res.strip_prefix("OK:") {
-                    println!("WORKSPACE_RELOAD_SELF_TEST_OK {rest}");
-                    self.phase = 99;
-                    state.delegate.should_exit.set(true);
-                } else {
-                    self.fail(&format!("workspace-reload mismatch: {res}"));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn advance_starter(&mut self, state: &mut State, now: Instant) {
-        match self.phase {
-            1 => {
-                self.start_eval(
-                    state,
-                    "(() => { \
-                        const input = document.getElementById('starter-input'); \
-                        input.value = 'Hello 日本😀'; \
-                        document.getElementById('btn-echo-sync').click(); \
-                        const syncReply = document.getElementById('starter-reply').textContent; \
-                        const denied = window.Draconium.invoke('save_note', '{}'); \
-                        if (denied.ok) { return 'BAD:unauthorized command allowed'; } \
-                        window.__starterAsyncDone = false; \
-                        document.getElementById('btn-echo-async').click(); \
-                        setTimeout(() => { window.__starterAsyncDone = true; }, 160); \
-                        return syncReply.includes('Response #1 (9 chars)') ? 'STEP1:' + syncReply : 'BAD:' + syncReply; \
-                    })()",
-                );
-                self.phase = 2;
-            }
-            2 => {
-                let Some(value) = self.take_eval() else {
-                    return;
-                };
-                let JSValue::String(summary) = value else {
-                    self.fail(&format!("unexpected starter phase 1: {value:?}"));
-                };
-                if !summary.starts_with("STEP1:") {
-                    self.fail(&format!("starter sync failed: {summary}"));
-                }
-                self.wait_until = Some(now + Duration::from_millis(200));
-                self.phase = 3;
-            }
-            3 => {
-                self.start_eval(
-                    state,
-                    "document.getElementById('starter-reply').textContent",
-                );
-                self.phase = 4;
-            }
-            4 => {
-                let Some(value) = self.take_eval() else {
-                    return;
-                };
-                let JSValue::String(reply) = value else {
-                    self.fail(&format!("unexpected starter phase 4: {value:?}"));
-                };
-                if reply.contains("Response #2 (9 chars)") {
-                    println!("STARTER_SELF_TEST_OK {reply}");
-                    self.phase = 99;
-                    state.delegate.should_exit.set(true);
-                } else {
-                    self.fail(&format!("starter async mismatch: {reply}"));
-                }
-            }
-            _ => {}
-        }
     }
 }
 

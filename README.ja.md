@@ -77,7 +77,7 @@ let config = HostConfig::new("Draconium Folio", url)
     .with_embedded_assets(EMBEDDED_ASSETS)
     .with_capabilities(caps);
 
-run(config, WorkspaceApp::new(data_dir), None)?;
+run(config, WorkspaceApp::new(data_dir))?;
 ```
 
 ---
@@ -145,18 +145,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -App wor
 ```text
 assets/                     Draconium アイコン SVG およびダーク／ライト用ロゴ SVG
 crates/draconium-host/      独立した Servo 0.9.0 汎用デスクトップホストライブラリクレート
-  src/lib.rs                公開ライブラリ API (HostConfig / WindowConfig / HostHandler / Capabilities / run)
-  src/host.rs               イベントループ・Servo 統合・子ウィンドウ・キャプチャ基盤
+  src/lib.rs                公開ライブラリ API (HostConfig / WindowConfig / HostHandler / HostAutomation / Capabilities / run)
+  src/host.rs               イベントループ・Servo 統合・子ウィンドウ・キャプチャ・自動化フック
+  src/host_state.rs         純 Rust ホスト状態管理・有界キュー・ブリッジコマンドパーサー
   src/bridge.rs             プリロードブリッジ・トークン認証 IPC・デスクトップ統合シム
   src/policy.rs             宣言的 Capabilities ACL・子ウィンドウ権限減衰
   src/protocol.rs           アセットパス・アプリ供給 EmbeddedAsset 検索・厳格 CSP
   src/dn_protocol.rs        dn://app/ 用の Servo プロトコルハンドラー
   src/unix_platform.rs      macOS / Linux ネイティブバックエンドと実行時 PlatformCapabilities 照会
+  src/win32_ffi.rs          集約 Win32 ABI 型定義・構造体・extern "system" バインディング
   examples/hello.rs         draconium-host を直接利用する最小スタンドアロンサンプル
 probes/servo/               draconium-host を利用するショーケースバイナリ (draconium)
   src/main.rs               Folio / Starter / Probe の CLI 配線と埋め込み UI アセット
   src/workspace.rs          Folio ローカル Markdown ワークスペース実装
   src/starter.rs            最小開発テンプレート実装
+  src/self_test.rs          ショーケース向け HostAutomation ドライバ (--self-test モード)
   vendor/servo-paint/       Servo 0.9.0 向け最小パッチ（120ms ホイール補間＋サブピクセル余剰正規化）
 probes/webview2/            WebView2 比較バイナリ (draconium-webview2、wry 0.57.1)
 ui/                         Servo / WebView2 共通比較画面（--probe）

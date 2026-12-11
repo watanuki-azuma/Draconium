@@ -178,4 +178,4 @@ jobs:
 
       - name: Run host library tests, including input mappings
         if: github.event_name == 'workflow_dispatch' && runner.os == 'Windows'
-        run: cargo test --release --locked -p draconium-host --lib ${{ inputs.media_gstreamer && '--features draconium-host/media-gstreamer' || '' }} --manifest-path probes/servo/Cargo.toml
+        run: cargo test --release --locked -p draconium-host --lib --tests ${{ inputs.media_gstreamer && '--features draconium-host/media-gstreamer' || '' }} --manifest-path probes/servo/Cargo.toml

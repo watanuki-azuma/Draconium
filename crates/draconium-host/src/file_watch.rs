@@ -111,14 +111,23 @@ fn parse_id(value: &str) -> Result<u64, String> {
         .map_err(|_| "invalid directory watch ID".to_owned())
 }
 
+#[cfg(all(target_os = "windows", not(test)))]
+use crate::win32_ffi;
+#[cfg(all(target_os = "windows", test))]
+#[allow(dead_code)]
+#[path = "win32_ffi.rs"]
+mod win32_ffi;
+
 #[cfg(windows)]
 mod win {
-    use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Component, PathBuf, Prefix};
 
-    type Handle = *mut c_void;
-    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    use super::win32_ffi::{
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+        GetDriveTypeW, Handle, INVALID_HANDLE_VALUE, WaitForSingleObject,
+    };
+
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
     const WAIT_OBJECT_0: u32 = 0;
@@ -126,15 +135,6 @@ mod win {
 
     // Direct children only: names, attributes, size, and last-write changes.
     const FILTER: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn FindFirstChangeNotificationW(path: *const u16, subtree: i32, filter: u32) -> Handle;
-        fn FindNextChangeNotification(handle: Handle) -> i32;
-        fn FindCloseChangeNotification(handle: Handle) -> i32;
-        fn GetDriveTypeW(root: *const u16) -> u32;
-        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
-    }
 
     pub(super) struct ChangeNotification(Handle);
 

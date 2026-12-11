@@ -6,6 +6,9 @@ mod json;
 mod platform_services;
 #[path = "../crates/draconium-host/src/unix_platform.rs"]
 mod unix_platform;
+#[cfg(target_os = "windows")]
+#[path = "../crates/draconium-host/src/win32_ffi.rs"]
+mod win32_ffi;
 
 use std::path::PathBuf;
 use std::process::Command;

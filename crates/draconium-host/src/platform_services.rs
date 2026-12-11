@@ -67,7 +67,7 @@ pub fn opacity_to_alpha(value: f64) -> Option<u8> {
 pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return Err("ホットキー指定が空です".to_owned());
+        return Err("Hotkey specification is empty".to_owned());
     }
     let mut modifiers = 0u32;
     let mut vk: Option<u32> = None;
@@ -75,7 +75,7 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
     for raw_part in trimmed.split('+') {
         let part = raw_part.trim();
         if part.is_empty() {
-            return Err(format!("ホットキーの書式が不正です: {spec}"));
+            return Err(format!("Invalid hotkey format: {spec}"));
         }
         let upper = part.to_ascii_uppercase();
         match upper.as_str() {
@@ -85,11 +85,11 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
             "WIN" | "SUPER" | "META" | "CMD" | "COMMAND" => modifiers |= MOD_WIN,
             _ => {
                 if vk.is_some() {
-                    return Err(format!("メインキーは 1 つだけ指定できます: {spec}"));
+                    return Err(format!("Only one primary key can be specified: {spec}"));
                 }
                 vk = Some(
                     parse_virtual_key(&upper)
-                        .ok_or_else(|| format!("未対応のホットキーです: {part}"))?,
+                        .ok_or_else(|| format!("Unsupported hotkey: {part}"))?,
                 );
             }
         }
@@ -97,10 +97,10 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
 
     if modifiers == 0 {
         return Err(format!(
-            "グローバルホットキーには Ctrl / Alt / Shift / Win のいずれかが必要です: {spec}"
+            "Global hotkeys require at least one of Ctrl / Alt / Shift / Win: {spec}"
         ));
     }
-    let key = vk.ok_or_else(|| format!("メインキーが指定されていません: {spec}"))?;
+    let key = vk.ok_or_else(|| format!("No primary key specified: {spec}"))?;
     Ok((modifiers | MOD_NOREPEAT, key))
 }
 
@@ -161,19 +161,19 @@ pub fn validate_devtools_addr(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let (host, port_str) = trimmed
         .rsplit_once(':')
-        .ok_or_else(|| format!("devtools アドレスは host:port 形式で指定してください: {raw}"))?;
+        .ok_or_else(|| format!("devtools address must be formatted as host:port: {raw}"))?;
     let port: u16 = port_str
         .parse()
-        .map_err(|_| format!("devtools ポート番号が不正です: {port_str}"))?;
+        .map_err(|_| format!("Invalid devtools port number: {port_str}"))?;
     if port == 0 {
-        return Err("devtools ポート番号に 0 は指定できません".to_owned());
+        return Err("devtools port number must not be 0".to_owned());
     }
     let normalized_host = match host.to_ascii_lowercase().as_str() {
         "127.0.0.1" | "localhost" => "127.0.0.1",
         "[::1]" => "[::1]",
         _ => {
             return Err(format!(
-                "devtools はループバック (127.0.0.1 / localhost / [::1]) のみ許可されます: {host}"
+                "devtools only allows loopback addresses (127.0.0.1 / localhost / [::1]): {host}"
             ));
         }
     };
@@ -225,12 +225,12 @@ pub fn base64_decode(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
             saw_pad = true;
             pad_count += 1;
             if pad_count > 2 {
-                return Err("base64 の長さが不正です".to_owned());
+                return Err("Invalid base64 length".to_owned());
             }
             0
         } else {
             if saw_pad {
-                return Err("base64 パディングの後に文字があります".to_owned());
+                return Err("Unexpected characters after base64 padding".to_owned());
             }
             match byte {
                 b'A'..=b'Z' => byte - b'A',
@@ -238,7 +238,7 @@ pub fn base64_decode(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
                 b'0'..=b'9' => byte - b'0' + 52,
                 b'+' => 62,
                 b'/' => 63,
-                _ => return Err("base64 に不正な文字が含まれています".to_owned()),
+                _ => return Err("Invalid character in base64 input".to_owned()),
             }
         };
         group[group_len] = v;
@@ -246,7 +246,7 @@ pub fn base64_decode(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         if group_len == 4 {
             let emit = 3 - pad_count;
             if out.len().saturating_add(emit) > max_bytes {
-                return Err("データサイズが上限を超えています".to_owned());
+                return Err("Decoded data size exceeds limit".to_owned());
             }
             let n = (u32::from(group[0]) << 18)
                 | (u32::from(group[1]) << 12)
@@ -265,7 +265,7 @@ pub fn base64_decode(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         }
     }
     if group_len != 0 {
-        return Err("base64 の長さが不正です".to_owned());
+        return Err("Invalid base64 length".to_owned());
     }
     Ok(out)
 }
@@ -289,29 +289,17 @@ fn fill_os_random(bytes: &mut [u8]) -> bool {
 /// (`BCryptGenRandom` with the system-preferred RNG).
 #[cfg(windows)]
 fn fill_os_random(bytes: &mut [u8]) -> bool {
-    #[link(name = "bcrypt")]
-    unsafe extern "system" {
-        fn BCryptGenRandom(
-            h_algorithm: *mut std::ffi::c_void,
-            pb_buffer: *mut u8,
-            cb_buffer: u32,
-            dw_flags: u32,
-        ) -> i32;
-    }
-    /// `BCRYPT_USE_SYSTEM_PREFERRED_RNG`: use the system-preferred RNG
-    /// without opening an algorithm handle first.
-    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     let Ok(len) = u32::try_from(bytes.len()) else {
         return false;
     };
     // SAFETY: `bytes` is a valid writable buffer of `len` bytes and the
     // system-preferred RNG needs no algorithm handle.
     let status = unsafe {
-        BCryptGenRandom(
+        crate::win32_ffi::BCryptGenRandom(
             std::ptr::null_mut(),
             bytes.as_mut_ptr(),
             len,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            crate::win32_ffi::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         )
     };
     status == 0
@@ -429,36 +417,37 @@ impl FileAccessRegistry {
         self.entries
             .get(token.trim())
             .cloned()
-            .ok_or_else(|| "許可されていないファイルトークンです".to_owned())
+            .ok_or_else(|| "Unauthorized file token".to_owned())
     }
 
     /// Read raw bytes from an already-authorized path (capped at `MAX_CAPABILITY_FILE_BYTES`).
     pub fn read_authorized_path_bytes(path: &Path) -> Result<Vec<u8>, String> {
-        let meta = std::fs::metadata(path).map_err(|err| format!("ファイル情報取得失敗: {err}"))?;
+        let meta =
+            std::fs::metadata(path).map_err(|err| format!("Failed to inspect file: {err}"))?;
         if !meta.is_file() {
-            return Err("通常ファイル以外は読み込めません".to_owned());
+            return Err("Only regular files can be read".to_owned());
         }
         if meta.len() > MAX_CAPABILITY_FILE_BYTES as u64 {
             return Err(format!(
-                "ファイルサイズが上限 ({} MiB) を超えています",
+                "File size exceeds limit ({} MiB)",
                 MAX_CAPABILITY_FILE_BYTES / (1024 * 1024)
             ));
         }
         let file =
-            std::fs::File::open(path).map_err(|err| format!("ファイル読み込み失敗: {err}"))?;
+            std::fs::File::open(path).map_err(|err| format!("Failed to read file: {err}"))?;
         let mut bytes = Vec::with_capacity(meta.len() as usize);
         file.take(MAX_CAPABILITY_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|err| format!("ファイル読み込み失敗: {err}"))?;
+            .map_err(|err| format!("Failed to read file: {err}"))?;
         if bytes.len() > MAX_CAPABILITY_FILE_BYTES {
-            return Err("ファイルサイズが上限を超えています".to_owned());
+            return Err("File size exceeds limit".to_owned());
         }
         Ok(bytes)
     }
 
     pub fn read_authorized_path_text(path: &Path) -> Result<String, String> {
         let bytes = Self::read_authorized_path_bytes(path)?;
-        String::from_utf8(bytes).map_err(|_| "UTF-8 テキストとして読み込めませんでした".to_owned())
+        String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8 text".to_owned())
     }
 
     pub fn read_authorized_path_base64(path: &Path) -> Result<String, String> {
@@ -546,19 +535,19 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
 /// `BITMAPINFOHEADER` + bottom-up 32-bpp BGRA rows).
 pub fn rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
-        return Err("画像サイズが 0 です".to_owned());
+        return Err("Image dimensions must not be zero".to_owned());
     }
     let pixels = (width as usize)
         .checked_mul(height as usize)
-        .ok_or_else(|| "画像サイズがオーバーフローしました".to_owned())?;
+        .ok_or_else(|| "Image dimensions overflowed".to_owned())?;
     if pixels > MAX_CLIPBOARD_IMAGE_PIXELS {
-        return Err("画像解像度が上限を超えています".to_owned());
+        return Err("Image resolution exceeds limit".to_owned());
     }
     let byte_len = pixels
         .checked_mul(4)
-        .ok_or_else(|| "画像バイト数がオーバーフローしました".to_owned())?;
+        .ok_or_else(|| "Image byte size overflowed".to_owned())?;
     if rgba.len() != byte_len {
-        return Err("RGBA バッファ長が width * height * 4 と一致しません".to_owned());
+        return Err("RGBA buffer length does not match width * height * 4".to_owned());
     }
     let mut out = Vec::with_capacity(40 + byte_len);
     out.extend_from_slice(&40u32.to_le_bytes()); // biSize
@@ -587,11 +576,11 @@ pub fn rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Stri
 /// bottom-up or top-down) into top-down `(width, height, rgba_bytes)`.
 pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if dib.len() < 40 {
-        return Err("DIB ヘッダが 40 バイト未満です".to_owned());
+        return Err("DIB header is smaller than 40 bytes".to_owned());
     }
     let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
     if bi_size < 40 || bi_size > dib.len() {
-        return Err("DIB biSize が不正です".to_owned());
+        return Err("Invalid DIB biSize".to_owned());
     }
     let bi_width = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
     let bi_height = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
@@ -600,20 +589,20 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let bi_clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
 
     if bi_width <= 0 || bi_height == 0 || bi_height == i32::MIN {
-        return Err("DIB の幅または高さが不正です".to_owned());
+        return Err("Invalid DIB width or height".to_owned());
     }
     let width = bi_width as u32;
     let top_down = bi_height < 0;
     let height = bi_height.unsigned_abs();
     let pixels = (width as usize)
         .checked_mul(height as usize)
-        .ok_or_else(|| "DIB ピクセル数がオーバーフローしました".to_owned())?;
+        .ok_or_else(|| "DIB pixel count overflowed".to_owned())?;
     if pixels > MAX_CLIPBOARD_IMAGE_PIXELS {
-        return Err("DIB 解像度が上限を超えています".to_owned());
+        return Err("DIB resolution exceeds limit".to_owned());
     }
     if !matches!(bi_bit_count, 24 | 32) || !matches!(bi_compression, 0 | 3) {
         return Err(format!(
-            "未対応の DIB 形式です (bpp={bi_bit_count}, compression={bi_compression})"
+            "Unsupported DIB format (bpp={bi_bit_count}, compression={bi_compression})"
         ));
     }
     let extra_masks = if bi_compression == 3 && bi_size == 40 && bi_clr_used == 0 {
@@ -624,7 +613,7 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let pixel_offset = bi_size
         .checked_add(bi_clr_used.saturating_mul(4))
         .and_then(|v| v.checked_add(extra_masks))
-        .ok_or_else(|| "DIB オフセットが不正です".to_owned())?;
+        .ok_or_else(|| "Invalid DIB pixel offset".to_owned())?;
     let stride = if bi_bit_count == 24 {
         ((width as usize) * 3 + 3) & !3
     } else {
@@ -632,9 +621,9 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     };
     let required = pixel_offset
         .checked_add(stride.saturating_mul(height as usize))
-        .ok_or_else(|| "DIB サイズが不正です".to_owned())?;
+        .ok_or_else(|| "Invalid DIB size".to_owned())?;
     if dib.len() < required {
-        return Err("DIB データが不足しています".to_owned());
+        return Err("Incomplete DIB payload".to_owned());
     }
 
     let mut rgba = vec![0u8; pixels * 4];
@@ -680,7 +669,7 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 #[cfg(test)]
 pub fn encode_dib_as_bmp(dib: &[u8]) -> Result<Vec<u8>, String> {
     if dib.len() < 40 {
-        return Err("DIB ヘッダが不足しています".to_owned());
+        return Err("Incomplete DIB header".to_owned());
     }
     let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
     let bi_compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
@@ -692,7 +681,8 @@ pub fn encode_dib_as_bmp(dib: &[u8]) -> Result<Vec<u8>, String> {
     } else {
         0
     };
-    let file_size = u32::try_from(14 + dib.len()).map_err(|_| "BMP が大きすぎます".to_owned())?;
+    let file_size =
+        u32::try_from(14 + dib.len()).map_err(|_| "BMP payload too large".to_owned())?;
     let pixel_offset = 14u32
         .saturating_add(bi_size)
         .saturating_add(color_table_bytes);
@@ -709,7 +699,7 @@ pub fn encode_dib_as_bmp(dib: &[u8]) -> Result<Vec<u8>, String> {
 /// Strip the 14-byte `"BM"` file header from a BMP image and validate its DIB header.
 pub fn decode_bmp_to_dib(bmp: &[u8]) -> Result<Vec<u8>, String> {
     if bmp.len() < 54 || &bmp[0..2] != b"BM" {
-        return Err("有効な BMP データではありません".to_owned());
+        return Err("Invalid BMP data".to_owned());
     }
     let dib = &bmp[14..];
     let _ = dib_to_rgba(dib)?;
@@ -803,13 +793,13 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
 /// (uncompressed) zlib DEFLATE blocks (zero external dependencies).
 pub fn encode_rgba_as_stored_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
-        return Err("PNG 画像サイズが 0 です".to_owned());
+        return Err("PNG image dimensions must not be zero".to_owned());
     }
     let pixels = (width as usize)
         .checked_mul(height as usize)
-        .ok_or_else(|| "PNG ピクセル数がオーバーフローしました".to_owned())?;
+        .ok_or_else(|| "PNG pixel count overflowed".to_owned())?;
     if pixels > MAX_CLIPBOARD_IMAGE_PIXELS || rgba.len() != pixels * 4 {
-        return Err("PNG RGBA バッファサイズが不整合です".to_owned());
+        return Err("PNG RGBA buffer size mismatch".to_owned());
     }
     let row_bytes = (width as usize) * 4;
     let raw_len = (row_bytes + 1) * (height as usize);
@@ -881,13 +871,13 @@ pub fn encode_rgba_as_stored_png(width: u32, height: u32, rgba: &[u8]) -> Result
 /// embedding a `/FlateDecode` RGB `/Image` XObject (zero external dependencies).
 pub fn encode_rgba_as_raster_pdf(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
-        return Err("PDF 画像サイズが 0 です".to_owned());
+        return Err("PDF image dimensions must not be zero".to_owned());
     }
     let pixels = (width as usize)
         .checked_mul(height as usize)
-        .ok_or_else(|| "PDF ピクセル数がオーバーフローしました".to_owned())?;
+        .ok_or_else(|| "PDF pixel count overflowed".to_owned())?;
     if pixels > MAX_CLIPBOARD_IMAGE_PIXELS || rgba.len() != pixels * 4 {
-        return Err("PDF RGBA バッファサイズが不整合です".to_owned());
+        return Err("PDF RGBA buffer size mismatch".to_owned());
     }
     let mut rgb = Vec::with_capacity(pixels * 3);
     for px in rgba.chunks_exact(4) {
@@ -953,13 +943,13 @@ pub fn encode_rgba_as_raster_pdf(width: u32, height: u32, rgba: &[u8]) -> Result
 pub fn validate_registry_app_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
-        return Err("アプリ登録名は 1〜64 文字で指定してください".to_owned());
+        return Err("App registration name must be 1 to 64 characters".to_owned());
     }
     if !trimmed
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
     {
-        return Err("アプリ登録名に使用できない文字が含まれています".to_owned());
+        return Err("App registration name contains unsupported characters".to_owned());
     }
     Ok(trimmed.to_owned())
 }
@@ -1016,16 +1006,16 @@ pub fn format_win32_command_line(exe: &Path, args: &[&str]) -> String {
 pub fn validate_custom_uri_scheme(scheme: &str) -> Result<String, String> {
     let lower = scheme.trim().to_ascii_lowercase();
     if lower.len() < 3 || lower.len() > 32 {
-        return Err("カスタム URI スキームは 3〜32 文字で指定してください".to_owned());
+        return Err("Custom URI scheme must be 3 to 32 characters".to_owned());
     }
     let mut chars = lower.chars();
     if !chars.next().is_some_and(|ch| ch.is_ascii_lowercase()) {
-        return Err("カスタム URI スキームは英小文字で始まる必要があります".to_owned());
+        return Err("Custom URI scheme must start with a lowercase ASCII letter".to_owned());
     }
     if !chars
         .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '+' | '.' | '-'))
     {
-        return Err("カスタム URI スキームに使用できない文字が含まれています".to_owned());
+        return Err("Custom URI scheme contains unsupported characters".to_owned());
     }
     const FORBIDDEN: &[&str] = &[
         "http",
@@ -1053,7 +1043,7 @@ pub fn validate_custom_uri_scheme(scheme: &str) -> Result<String, String> {
         || lower.starts_with("search")
         || lower.starts_with("windows")
     {
-        return Err(format!("予約済みスキームは登録できません: {lower}"));
+        return Err(format!("Reserved URI scheme cannot be registered: {lower}"));
     }
     Ok(lower)
 }
@@ -1237,7 +1227,7 @@ pub fn write_crash_report(dir: &Path, report: &CrashReport) -> Result<PathBuf, S
     }
     directory
         .create(dir)
-        .map_err(|err| format!("クラッシュレポート保存先作成失敗: {err}"))?;
+        .map_err(|err| format!("Failed to create crash report directory: {err}"))?;
     static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
     let file_name = format!(
         "crash-{:015}-{}-{:016x}.crash.json",
@@ -1248,11 +1238,11 @@ pub fn write_crash_report(dir: &Path, report: &CrashReport) -> Result<PathBuf, S
     let path = dir.join(file_name);
     let mut file = file_options
         .open(&path)
-        .map_err(|err| format!("クラッシュレポート書き込み失敗: {err}"))?;
+        .map_err(|err| format!("Failed to write crash report: {err}"))?;
     if let Err(err) = file.write_all(report.to_json().as_bytes()) {
         drop(file);
         let _ = std::fs::remove_file(&path);
-        return Err(format!("クラッシュレポート書き込み失敗: {err}"));
+        return Err(format!("Failed to write crash report: {err}"));
     }
 
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -1301,9 +1291,15 @@ mod win32 {
         out
     }
 
-    type Hwnd = isize;
-    type Handle = isize;
-    type Hkey = isize;
+    use crate::win32_ffi::{
+        CloseClipboard, CloseHandle, CopyDataStruct, CreateMutexW, CryptIntegerBlob,
+        CryptProtectData, CryptUnprotectData, DwmSetWindowAttribute, EmptyClipboard, FindWindowExW,
+        GetClipboardData, GetLastError, GetWindowLongPtrW, GlobalAlloc, GlobalFree, GlobalLock,
+        GlobalSize, GlobalUnlock, Handle, Hkey, Hwnd, IsClipboardFormatAvailable, LocalFree,
+        OpenClipboard, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
+        RegOpenKeyExW, RegSetValueExW, RegisterClipboardFormatW, SendMessageTimeoutW,
+        SetClipboardData, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    };
 
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TRANSPARENT: isize = 0x0000_0020;
@@ -1340,141 +1336,6 @@ mod win32 {
     const SMTO_BLOCK: u32 = 0x0001;
     const SMTO_ABORTIFHUNG: u32 = 0x0002;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CryptIntegerBlob {
-        cb_data: u32,
-        pb_data: *mut u8,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CopyDataStruct {
-        dw_data: usize,
-        cb_data: u32,
-        lp_data: *const c_void,
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
-        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
-        fn SetLayeredWindowAttributes(hwnd: Hwnd, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
-        fn OpenClipboard(hwnd_new_owner: Hwnd) -> i32;
-        fn CloseClipboard() -> i32;
-        fn EmptyClipboard() -> i32;
-        fn GetClipboardData(format: u32) -> *mut c_void;
-        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
-        fn RegisterClipboardFormatW(format: *const u16) -> u32;
-        fn FindWindowExW(
-            parent: Hwnd,
-            child_after: Hwnd,
-            class_name: *const u16,
-            window_name: *const u16,
-        ) -> Hwnd;
-        fn SendMessageTimeoutW(
-            hwnd: Hwnd,
-            msg: u32,
-            wparam: usize,
-            lparam: isize,
-            flags: u32,
-            timeout: u32,
-            result: *mut usize,
-        ) -> isize;
-    }
-
-    #[link(name = "dwmapi")]
-    unsafe extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: Hwnd,
-            dw_attribute: u32,
-            pv_attribute: *const c_void,
-            cb_attribute: u32,
-        ) -> i32;
-    }
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn RegGetValueW(
-            hkey: Hkey,
-            sub_key: *const u16,
-            value: *const u16,
-            flags: u32,
-            out_type: *mut u32,
-            data: *mut c_void,
-            data_len: *mut u32,
-        ) -> u32;
-        fn RegCreateKeyExW(
-            hkey: Hkey,
-            sub_key: *const u16,
-            reserved: u32,
-            class: *const u16,
-            options: u32,
-            sam_desired: u32,
-            security_attributes: *const c_void,
-            out_result: *mut Hkey,
-            out_disposition: *mut u32,
-        ) -> u32;
-        fn RegOpenKeyExW(
-            hkey: Hkey,
-            sub_key: *const u16,
-            options: u32,
-            sam_desired: u32,
-            out_result: *mut Hkey,
-        ) -> u32;
-        fn RegSetValueExW(
-            hkey: Hkey,
-            value_name: *const u16,
-            reserved: u32,
-            dw_type: u32,
-            data: *const u8,
-            cb_data: u32,
-        ) -> u32;
-        fn RegDeleteValueW(hkey: Hkey, value_name: *const u16) -> u32;
-        fn RegDeleteTreeW(hkey: Hkey, sub_key: *const u16) -> u32;
-        fn RegCloseKey(hkey: Hkey) -> u32;
-    }
-
-    #[link(name = "crypt32")]
-    unsafe extern "system" {
-        fn CryptProtectData(
-            data_in: *const CryptIntegerBlob,
-            data_descr: *const u16,
-            optional_entropy: *const CryptIntegerBlob,
-            reserved: *const c_void,
-            prompt_struct: *const c_void,
-            flags: u32,
-            data_out: *mut CryptIntegerBlob,
-        ) -> i32;
-        fn CryptUnprotectData(
-            data_in: *const CryptIntegerBlob,
-            data_descr: *mut *mut u16,
-            optional_entropy: *const CryptIntegerBlob,
-            reserved: *const c_void,
-            prompt_struct: *const c_void,
-            flags: u32,
-            data_out: *mut CryptIntegerBlob,
-        ) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
-        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
-        fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
-        fn GlobalUnlock(hmem: *mut c_void) -> i32;
-        fn GlobalSize(hmem: *mut c_void) -> usize;
-        fn GlobalFree(hmem: *mut c_void) -> *mut c_void;
-        fn CreateMutexW(
-            mutex_attributes: *const c_void,
-            initial_owner: i32,
-            name: *const u16,
-        ) -> Handle;
-        fn CloseHandle(object: Handle) -> i32;
-        fn GetLastError() -> u32;
-    }
-
     struct ClipboardGuard;
 
     impl ClipboardGuard {
@@ -1489,7 +1350,7 @@ mod win32 {
                     std::thread::sleep(Duration::from_millis(8));
                 }
             }
-            Err("クリップボードを開けませんでした（他プロセスが使用中）".to_owned())
+            Err("Failed to open clipboard (in use by another process)".to_owned())
         }
     }
 
@@ -1510,12 +1371,12 @@ mod win32 {
     impl GlobalLockGuard {
         fn lock(hmem: *mut c_void) -> Result<Self, String> {
             if hmem.is_null() {
-                return Err("クリップボードメモリハンドルが空です".to_owned());
+                return Err("Clipboard memory handle is null".to_owned());
             }
             // SAFETY: Valid `HGLOBAL` from `GetClipboardData` or `GlobalAlloc`.
             let ptr = unsafe { GlobalLock(hmem).cast::<u8>() };
             if ptr.is_null() {
-                return Err("GlobalLock に失敗しました".to_owned());
+                return Err("GlobalLock failed".to_owned());
             }
             Ok(Self { hmem, ptr })
         }
@@ -1532,18 +1393,18 @@ mod win32 {
 
     fn set_clipboard_bytes(hwnd: Hwnd, format: u32, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > MAX_CLIPBOARD_BYTES {
-            return Err("クリップボード書き込みサイズが上限を超えています".to_owned());
+            return Err("Clipboard payload exceeds size limit".to_owned());
         }
         let _clip = ClipboardGuard::open(hwnd)?;
         // SAFETY: Clipboard is open on this thread.
         unsafe {
             if EmptyClipboard() == 0 {
-                return Err("EmptyClipboard に失敗しました".to_owned());
+                return Err("EmptyClipboard failed".to_owned());
             }
             let alloc_len = bytes.len().max(1);
             let hmem = GlobalAlloc(GMEM_MOVEABLE, alloc_len);
             if hmem.is_null() {
-                return Err("GlobalAlloc に失敗しました".to_owned());
+                return Err("GlobalAlloc failed".to_owned());
             }
             {
                 let lock = match GlobalLockGuard::lock(hmem) {
@@ -1562,7 +1423,7 @@ mod win32 {
             let transferred = SetClipboardData(format, hmem);
             if transferred.is_null() {
                 GlobalFree(hmem);
-                return Err("SetClipboardData に失敗しました".to_owned());
+                return Err("SetClipboardData failed".to_owned());
             }
         }
         Ok(())
@@ -1585,7 +1446,7 @@ mod win32 {
                 return Ok(Vec::new());
             }
             if size > MAX_CLIPBOARD_BYTES {
-                return Err("クリップボードデータが上限 (16 MiB) を超えています".to_owned());
+                return Err("Clipboard data exceeds 16 MiB limit".to_owned());
             }
             let lock = GlobalLockGuard::lock(hmem)?;
             let slice = std::slice::from_raw_parts(lock.ptr, size);
@@ -1627,7 +1488,7 @@ mod win32 {
     pub fn clipboard_read_html(hwnd: Hwnd) -> Result<String, String> {
         let fmt = html_clipboard_format();
         if fmt == 0 {
-            return Err("HTML Format の登録に失敗しました".to_owned());
+            return Err("Failed to register HTML Format".to_owned());
         }
         let raw = get_clipboard_bytes(hwnd, fmt)?;
         if raw.is_empty() {
@@ -1639,7 +1500,7 @@ mod win32 {
     pub fn clipboard_write_html(hwnd: Hwnd, fragment: &str) -> Result<(), String> {
         let fmt = html_clipboard_format();
         if fmt == 0 {
-            return Err("HTML Format の登録に失敗しました".to_owned());
+            return Err("Failed to register HTML Format".to_owned());
         }
         let mut payload = build_cf_html(fragment).into_bytes();
         payload.push(0);
@@ -1665,7 +1526,7 @@ mod win32 {
         let _clip = ClipboardGuard::open(hwnd)?;
         // SAFETY: Clipboard is open.
         if unsafe { EmptyClipboard() } == 0 {
-            return Err("EmptyClipboard に失敗しました".to_owned());
+            return Err("EmptyClipboard failed".to_owned());
         }
         Ok(())
     }
@@ -1693,9 +1554,7 @@ mod win32 {
             ERROR_FILE_NOT_FOUND => return Ok(false),
             ERROR_SUCCESS => {}
             _ => {
-                return Err(format!(
-                    "自動起動コマンドの確認に失敗しました (code={status})"
-                ));
+                return Err(format!("Failed to query autostart command (code={status})"));
             }
         }
         let end = command
@@ -1723,7 +1582,7 @@ mod win32 {
             ERROR_FILE_NOT_FOUND => Ok(true),
             ERROR_SUCCESS => Ok(!matches!(approval[0], 0x03 | 0x07)),
             _ => Err(format!(
-                "自動起動の許可状態の確認に失敗しました (code={status})"
+                "Failed to check autostart approval status (code={status})"
             )),
         }
     }
@@ -1746,7 +1605,7 @@ mod win32 {
         }
         if status != ERROR_SUCCESS {
             return Err(format!(
-                "自動起動の許可キーを開けませんでした (code={status})"
+                "Failed to open autostart approval key (code={status})"
             ));
         }
         let status = unsafe {
@@ -1758,7 +1617,7 @@ mod win32 {
             Ok(())
         } else {
             Err(format!(
-                "自動起動の許可状態を更新できませんでした (code={status})"
+                "Failed to update autostart approval status (code={status})"
             ))
         }
     }
@@ -1803,7 +1662,7 @@ mod win32 {
         }
         if open_status != ERROR_SUCCESS || hkey == 0 {
             return Err(format!(
-                "Run レジストリキーを開けませんでした (code={open_status})"
+                "Failed to open Run registry key (code={open_status})"
             ));
         }
         let res = if enabled {
@@ -1823,7 +1682,7 @@ mod win32 {
             if st == ERROR_SUCCESS {
                 Ok(())
             } else {
-                Err(format!("自動起動の登録に失敗しました (code={st})"))
+                Err(format!("Failed to register autostart (code={st})"))
             }
         } else {
             // SAFETY: Deleting value on open key.
@@ -1831,7 +1690,7 @@ mod win32 {
             if st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND {
                 Ok(())
             } else {
-                Err(format!("自動起動の解除に失敗しました (code={st})"))
+                Err(format!("Failed to unregister autostart (code={st})"))
             }
         };
         unsafe {
@@ -1867,7 +1726,7 @@ mod win32 {
             )
         };
         if st != ERROR_SUCCESS || root_key == 0 {
-            return Err(format!("URI スキームキーの作成に失敗しました (code={st})"));
+            return Err(format!("Failed to create URI scheme key (code={st})"));
         }
         let desc_w = wide_nul(&format!("URL:{clean} Protocol"));
         let empty_w = wide_nul("");
@@ -1910,7 +1769,7 @@ mod win32 {
         };
         if st_cmd != ERROR_SUCCESS || cmd_key == 0 {
             return Err(format!(
-                "URI スキームコマンドキーの作成に失敗しました (code={st_cmd})"
+                "Failed to create URI scheme command key (code={st_cmd})"
             ));
         }
         let cmd_val_w = wide_nul(command_line);
@@ -1931,9 +1790,7 @@ mod win32 {
         if st_set == ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(format!(
-                "URI スキームコマンドの設定に失敗しました (code={st_set})"
-            ))
+            Err(format!("Failed to set URI scheme command (code={st_set})"))
         }
     }
 
@@ -1953,7 +1810,7 @@ mod win32 {
             )
         };
         if st != ERROR_SUCCESS || classes_key == 0 {
-            return Err(format!("Software\\Classes を開けませんでした (code={st})"));
+            return Err(format!("Failed to open Software\\Classes (code={st})"));
         }
         // SAFETY: Deleting only the validated custom scheme subtree.
         let del_st = unsafe { RegDeleteTreeW(classes_key, scheme_w.as_ptr()) };
@@ -1963,7 +1820,7 @@ mod win32 {
         if del_st == ERROR_SUCCESS || del_st == ERROR_FILE_NOT_FOUND {
             Ok(())
         } else {
-            Err(format!("URI スキームの削除に失敗しました (code={del_st})"))
+            Err(format!("Failed to remove URI scheme (code={del_st})"))
         }
     }
 
@@ -2038,7 +1895,7 @@ mod win32 {
 
     pub fn set_window_opacity(hwnd: Hwnd, alpha: u8) -> Result<(), String> {
         if hwnd == 0 {
-            return Err("ウィンドウハンドルが取得できません".to_owned());
+            return Err("Window handle is not available".to_owned());
         }
         unsafe {
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -2046,7 +1903,7 @@ mod win32 {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED);
             }
             if SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) == 0 {
-                return Err("SetLayeredWindowAttributes に失敗しました".to_owned());
+                return Err("SetLayeredWindowAttributes failed".to_owned());
             }
         }
         Ok(())
@@ -2054,7 +1911,7 @@ mod win32 {
 
     pub fn set_window_click_through(hwnd: Hwnd, enabled: bool) -> Result<(), String> {
         if hwnd == 0 {
-            return Err("ウィンドウハンドルが取得できません".to_owned());
+            return Err("Window handle is not available".to_owned());
         }
         unsafe {
             let mut ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -2095,7 +1952,7 @@ mod win32 {
         let mut input_buf = plaintext.to_vec();
         let data_in = CryptIntegerBlob {
             cb_data: u32::try_from(input_buf.len())
-                .map_err(|_| "暗号化データが大きすぎます".to_owned())?,
+                .map_err(|_| "Plaintext data is too large".to_owned())?,
             pb_data: if input_buf.is_empty() {
                 ptr::null_mut()
             } else {
@@ -2118,7 +1975,7 @@ mod win32 {
             )
         };
         if ok == 0 {
-            return Err("DPAPI CryptProtectData に失敗しました".to_owned());
+            return Err("DPAPI CryptProtectData failed".to_owned());
         }
         let out = if data_out.pb_data.is_null() || data_out.cb_data == 0 {
             Vec::new()
@@ -2138,7 +1995,7 @@ mod win32 {
         let mut input_buf = ciphertext.to_vec();
         let data_in = CryptIntegerBlob {
             cb_data: u32::try_from(input_buf.len())
-                .map_err(|_| "復号データが大きすぎます".to_owned())?,
+                .map_err(|_| "Encrypted data is too large".to_owned())?,
             pb_data: if input_buf.is_empty() {
                 ptr::null_mut()
             } else {
@@ -2161,7 +2018,7 @@ mod win32 {
             )
         };
         if ok == 0 {
-            return Err("DPAPI CryptUnprotectData に失敗しました".to_owned());
+            return Err("DPAPI CryptUnprotectData failed".to_owned());
         }
         let out = if data_out.pb_data.is_null() || data_out.cb_data == 0 {
             Vec::new()
@@ -2185,8 +2042,8 @@ mod win32 {
         pub fn acquire(name: &str) -> Result<Option<Self>, String> {
             let wide = wide_nul(&instance_mutex_name(name));
             let handle = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
-            if handle == 0 {
-                return Err("単一インスタンス Mutex の作成に失敗しました".to_owned());
+            if handle.is_null() {
+                return Err("Failed to create single-instance mutex".to_owned());
             }
             let last_err = unsafe { GetLastError() };
             if last_err == ERROR_ALREADY_EXISTS {
@@ -2201,7 +2058,7 @@ mod win32 {
 
     impl Drop for SingleInstanceLock {
         fn drop(&mut self) {
-            if self.handle != 0 {
+            if !self.handle.is_null() {
                 unsafe {
                     CloseHandle(self.handle);
                 }
@@ -2241,7 +2098,7 @@ pub fn apply_dwm_dark_mode(hwnd: isize, dark: bool) {
 }
 
 pub fn set_window_opacity(hwnd: isize, opacity: f64) -> Result<(), String> {
-    let alpha = opacity_to_alpha(opacity).ok_or_else(|| "不正な不透明度です".to_owned())?;
+    let alpha = opacity_to_alpha(opacity).ok_or_else(|| "Invalid opacity value".to_owned())?;
     #[cfg(target_os = "windows")]
     {
         win32::set_window_opacity(hwnd, alpha)
@@ -2249,7 +2106,7 @@ pub fn set_window_opacity(hwnd: isize, opacity: f64) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (hwnd, alpha);
-        Err("ウィンドウ不透明度変更は Windows のみ対応です".to_owned())
+        Err("Window opacity control is only supported on Windows".to_owned())
     }
 }
 
@@ -2261,7 +2118,7 @@ pub fn set_window_click_through(hwnd: isize, enabled: bool) -> Result<(), String
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (hwnd, enabled);
-        Err("クリックスルー切替は Windows のみ対応です".to_owned())
+        Err("Click-through toggle is only supported on Windows".to_owned())
     }
 }
 
@@ -2288,7 +2145,7 @@ pub fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = plaintext;
-        Err("safeStorage (DPAPI) は Windows のみ対応です".to_owned())
+        Err("safeStorage (DPAPI) is only supported on Windows".to_owned())
     }
 }
 
@@ -2300,7 +2157,7 @@ pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = ciphertext;
-        Err("safeStorage (DPAPI) は Windows のみ対応です".to_owned())
+        Err("safeStorage (DPAPI) is only supported on Windows".to_owned())
     }
 }
 
@@ -2317,7 +2174,7 @@ pub fn clipboard_read_text(hwnd: isize) -> Result<String, String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = hwnd;
-        Err("クリップボードはこの OS では未対応です".to_owned())
+        Err("Clipboard is not supported on this OS".to_owned())
     }
 }
 
@@ -2334,7 +2191,7 @@ pub fn clipboard_write_text(hwnd: isize, text: &str) -> Result<(), String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (hwnd, text);
-        Err("クリップボードはこの OS では未対応です".to_owned())
+        Err("Clipboard is not supported on this OS".to_owned())
     }
 }
 
@@ -2351,7 +2208,7 @@ pub fn clipboard_read_html(hwnd: isize) -> Result<String, String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = hwnd;
-        Err("HTML クリップボードはこの OS では未対応です".to_owned())
+        Err("HTML clipboard is not supported on this OS".to_owned())
     }
 }
 
@@ -2368,7 +2225,7 @@ pub fn clipboard_write_html(hwnd: isize, fragment: &str) -> Result<(), String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (hwnd, fragment);
-        Err("HTML クリップボードはこの OS では未対応です".to_owned())
+        Err("HTML clipboard is not supported on this OS".to_owned())
     }
 }
 
@@ -2464,7 +2321,7 @@ pub fn clipboard_clear(hwnd: isize) -> Result<(), String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = hwnd;
-        Err("クリップボードはこの OS では未対応です".to_owned())
+        Err("Clipboard is not supported on this OS".to_owned())
     }
 }
 
@@ -2481,7 +2338,7 @@ pub fn autostart_is_enabled(app_name: &str) -> Result<bool, String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = app_name;
-        Err("自動起動設定はこの OS では未対応です".to_owned())
+        Err("Autostart configuration is not supported on this OS".to_owned())
     }
 }
 
@@ -2499,10 +2356,7 @@ pub fn autostart_set_enabled(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (enabled, command_line);
-        Err(
-            "自動起動設定はこの OS では autostart_set_enabled_for_exe を使用してください"
-                .to_owned(),
-        )
+        Err("Use autostart_set_enabled_for_exe for autostart configuration on this OS".to_owned())
     }
 }
 
@@ -2525,7 +2379,7 @@ pub fn autostart_set_enabled_for_exe(
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (app_name, enabled, exe, args);
-        Err("自動起動設定はこの OS では未対応です".to_owned())
+        Err("Autostart configuration is not supported on this OS".to_owned())
     }
 }
 
@@ -2539,7 +2393,7 @@ pub fn register_uri_scheme(scheme: &str, command_line: &str) -> Result<(), Strin
     #[cfg(not(target_os = "windows"))]
     {
         let _ = command_line;
-        Err("URI スキーム登録は Windows のみ対応です".to_owned())
+        Err("URI scheme registration is only supported on Windows".to_owned())
     }
 }
 

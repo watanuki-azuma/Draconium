@@ -426,7 +426,7 @@ impl Capabilities {
     pub fn check_app_command(&self, command: &str) -> Result<(), String> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
-            return Err("空のコマンド名は許可されていません".to_owned());
+            return Err("Empty command names are not permitted".to_owned());
         }
         match &self.allowed_app_commands {
             AllowedAppCommands::None => Err(format!("capability denied: app_command ({trimmed})")),

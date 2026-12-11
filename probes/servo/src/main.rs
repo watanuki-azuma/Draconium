@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+mod self_test;
 mod starter;
 mod workspace;
 
@@ -14,6 +15,7 @@ use draconium_host::{
     resolve_ui_path_from, run, try_resolve_app_url_from,
 };
 
+use crate::self_test::SelfTestRunner;
 use crate::starter::StarterApp;
 use crate::workspace::{WorkspaceApp, default_workspace_dir};
 
@@ -120,12 +122,19 @@ impl HostHandler for ProbeHandler {
     }
 }
 
-fn manifest_dir() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+fn showcase_base_dir() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        let nested = cwd.join("probes").join("servo");
+        if nested.is_dir() {
+            return nested;
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
 fn file_url(exe_relative: &str, manifest_relative: &str) -> Result<Url, String> {
-    let path = resolve_ui_path_from(manifest_dir(), exe_relative, manifest_relative)
+    let base_dir = showcase_base_dir();
+    let path = resolve_ui_path_from(&base_dir, exe_relative, manifest_relative)
         .canonicalize()
         .map_err(|err| format!("UI file unavailable ({exe_relative}): {err}"))?;
     Url::from_file_path(path).map_err(|()| "Invalid UI file path".to_owned())
@@ -307,7 +316,7 @@ fn build_host_config(
     crash_dir: PathBuf,
     cli: &CliArgs,
 ) -> HostConfig {
-    HostConfig::new(title, url)
+    let mut config = HostConfig::new(title, url)
         .with_window(window)
         .with_asset_root(asset_root)
         .with_embedded_assets(EMBEDDED_ASSETS)
@@ -320,7 +329,11 @@ fn build_host_config(
         .with_deep_link(cli.deep_link.clone())
         .with_raw_args(cli.raw_args.clone())
         .with_dev_origin(cli.dev_origin.clone())
-        .with_wasm_csp(cli.csp_wasm)
+        .with_wasm_csp(cli.csp_wasm);
+    if let Some(ref mode_name) = cli.self_test {
+        config = config.with_automation(SelfTestRunner::new(mode_name));
+    }
+    config
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -331,12 +344,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::process::exit(2);
         }
     };
+    let base_dir = showcase_base_dir();
 
     match cli.mode {
         Mode::Workspace => {
             let data_dir = default_workspace_dir(cli.workspace_dir.clone());
             let (url, asset_root) = try_resolve_app_url_from(
-                manifest_dir(),
+                &base_dir,
                 cli.dn_assets,
                 cli.dev_url.as_deref(),
                 "workspace.html",
@@ -355,12 +369,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 resolve_crash_dir(&cli, &data_dir),
                 &cli,
             );
-            run(config, WorkspaceApp::new(data_dir), cli.self_test)
+            run(config, WorkspaceApp::new(data_dir))
         }
         Mode::Starter => {
-            let base_dir = default_workspace_dir(None);
+            let data_dir = default_workspace_dir(None);
             let (url, asset_root) = try_resolve_app_url_from(
-                manifest_dir(),
+                &base_dir,
                 cli.dn_assets,
                 cli.dev_url.as_deref(),
                 "starter.html",
@@ -372,10 +386,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 url,
                 asset_root,
                 apply_cli_window(WindowConfig::standard(760, 560), &cli),
-                resolve_crash_dir(&cli, &base_dir),
+                resolve_crash_dir(&cli, &data_dir),
                 &cli,
             );
-            run(config, StarterApp::default(), cli.self_test)
+            run(config, StarterApp::default())
         }
         Mode::Probe => {
             if cli.dn_assets {
@@ -383,7 +397,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     "[info] --probe opens the shared comparison page (ui/index.html) via file://"
                 );
             }
-            let base_dir = default_workspace_dir(None);
+            let data_dir = default_workspace_dir(None);
             let url = if let Some(ref raw_dev) = cli.dev_url {
                 Url::parse(raw_dev)?
             } else {
@@ -394,10 +408,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 url,
                 None,
                 apply_cli_window(WindowConfig::default(), &cli),
-                resolve_crash_dir(&cli, &base_dir),
+                resolve_crash_dir(&cli, &data_dir),
                 &cli,
             );
-            run(config, ProbeHandler, cli.self_test)
+            run(config, ProbeHandler)
         }
     }
 }
