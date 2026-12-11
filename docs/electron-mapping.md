@@ -5,8 +5,8 @@
 
 ## Cross-Platform Window Controls
 
-`WindowConfig::with_min_size(Option<HostLogicalSize>)` and
-`WindowConfig::with_max_size(Option<HostLogicalSize>)` set logical inner-size
+`WindowConfig::with_min_size(Option<LogicalSize>)` and
+`WindowConfig::with_max_size(Option<LogicalSize>)` set logical inner-size
 limits when the native window is created.
 
 `Draconium.window` provides `setTitle`, `setFullscreen`, `isFullscreen`,

@@ -220,3 +220,85 @@ pub fn value_span(json: &str, key: &str) -> Option<(usize, usize)> {
     let rest = skip_json_value(value)?;
     Some((json.len() - value.len(), json.len() - rest.len()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_string_escapes_control_and_quote_characters() {
+        assert_eq!(
+            json_string("a\"b\\c\n\r\t\u{08}\u{0c}\u{01}界😀"),
+            r#""a\"b\\c\n\r\t\b\f\u0001界😀""#
+        );
+        assert_eq!(json_string(""), "\"\"");
+    }
+
+    #[test]
+    fn json_get_string_handles_escapes_surrogates_and_nested_objects() {
+        let payload = r#"{
+            "nested": {"name": "inner", "arr": [1, {"name": "deep"}]},
+            "escaped": "\"\\\/\b\f\n\r\t\u3042\uD83D\uDE00",
+            "name": "outer"
+        }"#;
+        assert_eq!(
+            json_get_string(payload, "escaped").as_deref(),
+            Some("\"\\/\u{08}\u{0C}\n\r\tあ😀")
+        );
+        assert_eq!(json_get_string(payload, "name").as_deref(), Some("outer"));
+        assert_eq!(json_get_string(payload, "missing"), None);
+
+        // Lone high/low surrogates and raw control chars inside strings are rejected.
+        assert_eq!(json_get_string(r#"{"k":"\uD800"}"#, "k"), None);
+        assert_eq!(json_get_string(r#"{"k":"\uDC00"}"#, "k"), None);
+        assert_eq!(json_get_string(r#"{"k":"\uD83D\u0041"}"#, "k"), None);
+        assert_eq!(json_get_string("{\"k\":\"a\nb\"}", "k"), None);
+    }
+
+    #[test]
+    fn json_get_bool_and_u32_parse_valid_and_reject_invalid() {
+        let payload = r#"{"ok": true, "no": false, "zero": 0, "max": 4294967295, "str": "true"}"#;
+        assert_eq!(json_get_bool(payload, "ok"), Some(true));
+        assert_eq!(json_get_bool(payload, "no"), Some(false));
+        assert_eq!(json_get_bool(payload, "str"), None);
+        assert_eq!(json_get_bool(payload, "missing"), None);
+
+        assert_eq!(json_get_u32(payload, "zero"), Some(0));
+        assert_eq!(json_get_u32(payload, "max"), Some(u32::MAX));
+        assert_eq!(json_get_u32(r#"{"n":-5}"#, "n"), None);
+        assert_eq!(json_get_u32(r#"{"n":4294967296}"#, "n"), None);
+
+        assert_eq!(json_get_strict_u32(payload, "zero"), Some(0));
+        assert_eq!(json_get_strict_u32(payload, "max"), Some(u32::MAX));
+        assert_eq!(json_get_strict_u32(r#"{"n":01}"#, "n"), None);
+        assert_eq!(json_get_strict_u32(r#"{"n":12px}"#, "n"), None);
+        assert_eq!(json_get_strict_u32(r#"{"n":12"#, "n"), None);
+    }
+
+    #[test]
+    fn json_get_string_array_and_value_span_cover_edge_cases() {
+        assert_eq!(json_get_string_array(r#"{"a": []}"#, "a"), Some(vec![]));
+        assert_eq!(
+            json_get_string_array(r#"{"a": ["x", "y\n\"z"]}"#, "a"),
+            Some(vec!["x".to_owned(), "y\n\"z".to_owned()])
+        );
+        for bad in [
+            r#"{"a": [,"x"]}"#,
+            r#"{"a": ["x" "y"]}"#,
+            r#"{"a": [1]}"#,
+            r#"{"a": ["x""#,
+            r#"{"a": "not-array"}"#,
+        ] {
+            assert_eq!(json_get_string_array(bad, "a"), None, "{bad}");
+        }
+
+        let src = r#"{"skip":{"k":1},"target":"val","num":42}"#;
+        let (s, e) = value_span(src, "target").unwrap();
+        assert_eq!(&src[s..e], "\"val\"");
+        let (ns, ne) = value_span(src, "num").unwrap();
+        assert_eq!(&src[ns..ne], "42");
+        let (os, oe) = value_span(src, "skip").unwrap();
+        assert_eq!(&src[os..oe], r#"{"k":1}"#);
+        assert_eq!(value_span(src, "k"), None);
+    }
+}

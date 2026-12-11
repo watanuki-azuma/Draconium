@@ -77,7 +77,7 @@ let config = HostConfig::new("Draconium Folio", url)
     .with_embedded_assets(EMBEDDED_ASSETS)
     .with_capabilities(caps);
 
-run(config, WorkspaceApp::new(data_dir), None)?;
+run(config, WorkspaceApp::new(data_dir))?;
 ```
 
 From JavaScript (injected automatically via `UserContentManager`):
@@ -159,18 +159,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -App wor
 ```text
 assets/                     Draconium SVG icon and dark/light logo lockups
 crates/draconium-host/      Standalone reusable Servo 0.9.0 desktop host library crate
-  src/lib.rs                Public library API (HostConfig, WindowConfig, HostHandler, Capabilities, run)
-  src/host.rs               Event loop, Servo runtime, child windows, capture & self-test harness
+  src/lib.rs                Public library API (HostConfig, WindowConfig, HostHandler, HostAutomation, Capabilities, run)
+  src/host.rs               Event loop, Servo runtime, child windows, capture, and automation hooks
+  src/host_state.rs         Pure-Rust host state machines, bounded queues, and bridge command parsers
   src/bridge.rs             Preload script, session-token IPC, desktop integration shims
   src/policy.rs             Declarative Capabilities ACL and child-window attenuation
   src/protocol.rs           Asset paths, caller-supplied EmbeddedAsset lookup, strict CSP
   src/dn_protocol.rs        Servo handler for dn://app/
   src/unix_platform.rs      macOS / Linux native backends and runtime PlatformCapabilities matrix
+  src/win32_ffi.rs          Consolidated Win32 ABI types, structs, and extern "system" bindings
   examples/hello.rs         Minimal standalone desktop app using draconium-host
 probes/servo/               Showcase binary (draconium) consuming draconium-host
   src/main.rs               CLI wiring and embedded UI assets for Folio, Starter, and Probe
   src/workspace.rs          Folio local Markdown workspace backend
   src/starter.rs            Minimal developer starter backend
+  src/self_test.rs          Showcase HostAutomation drivers (--self-test modes)
   vendor/servo-paint/       Minimal Servo 0.9.0 wheel-scroll smoothing & subpixel fix
 probes/webview2/            WebView2 comparison binary (draconium-webview2, wry 0.57.1)
 ui/                         Shared Servo vs WebView2 comparison page (--probe)

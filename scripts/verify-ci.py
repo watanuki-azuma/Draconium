@@ -255,10 +255,15 @@ def phase_static(verification: Verification) -> None:
             cwd=root,
         )
 
-    for directory in ("probes/servo/ui", "ui"):
-        js_files = sorted((root / directory).glob("*.js"))
+    for directory, pattern in (
+        ("probes/servo/ui", "*.js"),
+        ("ui", "*.js"),
+        ("probes/servo/ui/compat", "*.mjs"),
+        ("tests", "*.mjs"),
+    ):
+        js_files = sorted((root / directory).glob(pattern))
         if not js_files:
-            verification.check(f"Node syntax checks ({directory})", ["no *.js files found"])
+            verification.check(f"Node syntax checks ({directory})", [f"no {pattern} files found"])
         for js_file in js_files:
             relative_path = js_file.relative_to(root).as_posix()
             verification.command(
@@ -266,6 +271,16 @@ def phase_static(verification: Verification) -> None:
                 ["node", "--check", relative_path],
                 cwd=root,
             )
+
+    node_tests = sorted((root / "tests").glob("*.test.mjs"))
+    if not node_tests:
+        verification.check("Node integration tests (tests/*.test.mjs)", ["no *.test.mjs files found"])
+    else:
+        verification.command(
+            "node --test tests/*.test.mjs",
+            ["node", "--test", *[path.relative_to(root).as_posix() for path in node_tests]],
+            cwd=root,
+        )
 
     bridge = (root / "crates/draconium-host/src/bridge.rs").read_text(encoding="utf-8")
     preload = re.search(r'^pub const PRELOAD_SCRIPT: &str = r(#+)"(.*?)"\1;', bridge, re.M | re.S)
@@ -296,6 +311,9 @@ def phase_standalone_tests(verification: Verification) -> None:
         "crates/draconium-host/src/bridge.rs",
         "crates/draconium-host/src/protocol.rs",
         "crates/draconium-host/src/policy.rs",
+        "crates/draconium-host/src/host_state.rs",
+        "crates/draconium-host/src/json.rs",
+        "crates/draconium-host/src/native_tooltip.rs",
         "probes/servo/src/workspace.rs",
         "probes/servo/src/starter.rs",
         "probes/servo/vendor/servo-paint/wheel_scroll.rs",
@@ -335,8 +353,16 @@ def platform_harness_source(root: Path) -> str:
         "platform_capabilities": rust_path_literal(root / "crates/draconium-host/src/platform_capabilities.rs"),
         "unix_platform": rust_path_literal(root / "crates/draconium-host/src/unix_platform.rs"),
         "platform_services": rust_path_literal(root / "crates/draconium-host/src/platform_services.rs"),
+        "win32_ffi": rust_path_literal(root / "crates/draconium-host/src/win32_ffi.rs"),
     }
-    feature_modules = ["file_watch", "lifecycle", "native_menu", "transfer", "window_messaging"]
+    feature_modules = [
+        "file_watch",
+        "lifecycle",
+        "native_menu",
+        "native_tooltip",
+        "transfer",
+        "window_messaging",
+    ]
     feature_declarations = "\n".join(
         f'#[allow(dead_code)]\n#[path = "{rust_path_literal(root / "crates/draconium-host/src" / (name + ".rs"))}"]\nmod {name};'
         for name in feature_modules
@@ -344,6 +370,11 @@ def platform_harness_source(root: Path) -> str:
     return f'''
 
 {feature_declarations}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[path = "{sources["win32_ffi"]}"]
+mod win32_ffi;
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -388,6 +419,9 @@ pub mod platform {{
 // `unix_platform.rs`.
 #[cfg(not(test))]
 pub fn __ci_host_surface() {{
+    #[cfg(target_os = "windows")]
+    let _ = native_tooltip::NativeTooltip::show
+        as fn(isize, &str, f64) -> Option<native_tooltip::NativeTooltip>;
     let _start: fn(tray::TrayConfig, fn(tray::TrayAction)) -> Result<tray::TrayHandle, String> =
         tray::TrayHandle::start;
     let _ = (

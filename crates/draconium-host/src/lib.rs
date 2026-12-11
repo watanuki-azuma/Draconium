@@ -46,7 +46,7 @@
 //!         .with_asset_root(asset_root)
 //!         .with_embedded_assets(ASSETS)
 //!         .with_capabilities(Capabilities::restricted().with_app_commands(["ping"]));
-//!     run(config, MyApp, None)
+//!     run(config, MyApp)
 //! }
 //! ```
 
@@ -58,10 +58,11 @@ mod dn_protocol;
 mod embedder_ui;
 mod file_watch;
 mod host;
+mod host_state;
 mod input;
 #[doc(hidden)]
 pub mod json;
-#[cfg(target_os = "windows")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod native_tooltip;
 mod platform_capabilities;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -72,6 +73,9 @@ mod transfer;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod tray;
 mod unix_platform;
+#[cfg(target_os = "windows")]
+#[cfg_attr(test, allow(dead_code))]
+mod win32_ffi;
 mod window_state;
 
 mod lifecycle;
@@ -80,8 +84,9 @@ pub use url::Url;
 
 pub use crate::bridge::DevOrigin;
 pub use crate::host::{
-    HostConfig, HostHandler, WindowConfig, resolve_app_url, resolve_app_url_from, resolve_ui_path,
-    resolve_ui_path_from, run, try_resolve_app_url_from,
+    AutomationContext, AutomationJsValue, HostAutomation, HostConfig, HostHandler, WindowConfig,
+    resolve_app_url, resolve_app_url_from, resolve_ui_path, resolve_ui_path_from, run,
+    try_resolve_app_url_from,
 };
 pub use crate::policy::{AllowedAppCommands, Capabilities, Capability};
 pub use crate::protocol::{APP_AUTHORITY, DEFAULT_CSP, EmbeddedAsset, SCHEME, asset_url};

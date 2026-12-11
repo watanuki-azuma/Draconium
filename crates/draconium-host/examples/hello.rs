@@ -102,5 +102,5 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_asset_root(asset_root)
         .with_embedded_assets(EMBEDDED_ASSETS)
         .with_capabilities(Capabilities::restricted().with_app_commands(["greet"]));
-    run(config, HelloApp { calls: 0 }, None)
+    run(config, HelloApp { calls: 0 })
 }

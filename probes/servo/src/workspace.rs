@@ -53,7 +53,7 @@ Folio is a local-first Markdown workspace running on **Draconium** — a lightwe
 let config = HostConfig::new(\"Draconium Folio\", url)\n\
     .with_window(WindowConfig::custom_chrome(1240, 800))\n\
     .with_capabilities(Capabilities::standard_desktop());\n\
-host::run(config, WorkspaceApp::new(data_dir), None)?;\n\
+host::run(config, WorkspaceApp::new(data_dir))?;\n\
 ```\n",
     ),
     (

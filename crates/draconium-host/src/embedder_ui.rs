@@ -13,35 +13,6 @@
 
 use std::path::PathBuf;
 
-#[cfg(any(windows, test))]
-const MAX_TEXT_CHARS: usize = 600;
-
-#[cfg(any(windows, test))]
-pub(crate) fn encode_tooltip_text(text: &str) -> Option<Vec<u16>> {
-    let label: String = text
-        .chars()
-        .take(MAX_TEXT_CHARS)
-        .map(|c| match c {
-            '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
-            c if !crate::native_menu::is_native_label_character(c) => '\u{FFFD}',
-            c => c,
-        })
-        .collect();
-    let label = label.trim();
-    (!label.is_empty()).then(|| label.encode_utf16().chain([0]).collect())
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn tooltip_tracking_position(x: i32, y: i32, scale: f64) -> Option<isize> {
-    if !scale.is_finite() || scale <= 0.0 {
-        return None;
-    }
-    let scale = scale.clamp(0.5, 8.0);
-    let x = i16::try_from(x.saturating_add((12.0 * scale).round() as i32)).ok()?;
-    let y = i16::try_from(y.saturating_add((20.0 * scale).round() as i32)).ok()?;
-    Some((u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize)
-}
-
 /// A single entry in a native popup menu (shared by `ContextMenu` and
 /// `SelectElement`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,13 +131,13 @@ pub fn build_file_filter_wide(extensions: &[String]) -> Vec<u16> {
     let mut wide = Vec::<u16>::new();
     if !cleaned.is_empty() {
         let joined = cleaned.join(";");
-        let label = format!("対応ファイル ({joined})");
+        let label = format!("Supported Files ({joined})");
         wide.extend(label.encode_utf16());
         wide.push(0);
         wide.extend(joined.encode_utf16());
         wide.push(0);
     }
-    wide.extend("すべてのファイル (*.*)".encode_utf16());
+    wide.extend("All Files (*.*)".encode_utf16());
     wide.push(0);
     wide.extend("*.*".encode_utf16());
     wide.push(0);
@@ -249,10 +220,13 @@ mod win32 {
         parse_open_file_buffer, prefill_file_buffer, rgb_to_colorref,
     };
 
-    pub type Hwnd = isize;
-    type Hmenu = *mut c_void;
-    type Hinstance = isize;
-    type ColorRef = u32;
+    use crate::win32_ffi::{
+        AppendMenuW, ChooseColorW, ClientToScreen, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize, CommDlgExtendedError, CreatePopupMenu, DestroyMenu, GetForegroundWindow,
+        GetOpenFileNameW, GetSaveFileNameW, Guid, Hmenu, Hwnd, IsIconic, IsWindowVisible,
+        MessageBoxW, OpenFileNameW, Point, PostMessageW, SetForegroundWindow, ShellExecuteW,
+        TrackPopupMenuEx,
+    };
     const FNERR_BUFFERTOOSMALL: u32 = 0x3003;
 
     const MB_OK: u32 = 0x0000_0000;
@@ -285,119 +259,6 @@ mod win32 {
     const CC_RGBINIT: u32 = 0x0000_0001;
     const CC_FULLOPEN: u32 = 0x0000_0002;
     const SW_SHOWNORMAL: i32 = 1;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    #[cfg_attr(target_arch = "x86", repr(packed(1)))]
-    struct OpenFileNameW {
-        l_struct_size: u32,
-        hwnd_owner: Hwnd,
-        h_instance: Hinstance,
-        lpstr_filter: *const u16,
-        lpstr_custom_filter: *mut u16,
-        n_max_cust_filter: u32,
-        n_filter_index: u32,
-        lpstr_file: *mut u16,
-        n_max_file: u32,
-        lpstr_file_title: *mut u16,
-        n_max_file_title: u32,
-        lpstr_initial_dir: *const u16,
-        lpstr_title: *const u16,
-        flags: u32,
-        n_file_offset: u16,
-        n_file_extension: u16,
-        lpstr_def_ext: *const u16,
-        l_cust_data: isize,
-        lpfn_hook: *const c_void,
-        lp_template_name: *const u16,
-        pv_reserved: *mut c_void,
-        dw_reserved: u32,
-        flags_ex: u32,
-    }
-
-    #[repr(C)]
-    #[cfg_attr(target_arch = "x86", repr(packed(1)))]
-    struct ChooseColorW {
-        l_struct_size: u32,
-        hwnd_owner: Hwnd,
-        h_instance: Hwnd,
-        rgb_result: ColorRef,
-        lp_cust_colors: *mut ColorRef,
-        flags: u32,
-        l_cust_data: isize,
-        lpfn_hook: *const c_void,
-        lp_template_name: *const u16,
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, utype: u32) -> i32;
-        fn CreatePopupMenu() -> Hmenu;
-        fn AppendMenuW(hmenu: Hmenu, flags: u32, id_new_item: usize, new_item: *const u16) -> i32;
-        fn TrackPopupMenuEx(
-            hmenu: Hmenu,
-            flags: u32,
-            x: i32,
-            y: i32,
-            hwnd: Hwnd,
-            lptpm: *const c_void,
-        ) -> i32;
-        fn DestroyMenu(hmenu: Hmenu) -> i32;
-        fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
-        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
-        fn GetForegroundWindow() -> Hwnd;
-        fn IsWindowVisible(hwnd: Hwnd) -> i32;
-        fn IsIconic(hwnd: Hwnd) -> i32;
-        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
-    }
-
-    #[link(name = "comdlg32")]
-    unsafe extern "system" {
-        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
-        fn CommDlgExtendedError() -> u32;
-        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
-        fn ChooseColorW(lpcc: *mut ChooseColorW) -> i32;
-    }
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteW(
-            hwnd: Hwnd,
-            operation: *const u16,
-            file: *const u16,
-            parameters: *const u16,
-            directory: *const u16,
-            show_cmd: i32,
-        ) -> isize;
-    }
-
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
-        fn CoUninitialize();
-        fn CoCreateInstance(
-            rclsid: *const Guid,
-            p_unk_outer: *mut c_void,
-            dw_cls_context: u32,
-            riid: *const Guid,
-            ppv: *mut *mut c_void,
-        ) -> i32;
-        fn CoTaskMemFree(pv: *mut c_void);
-    }
-
-    #[repr(C)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
 
     const CLSID_FILE_OPEN_DIALOG: Guid = Guid {
         data1: 0xDC1C_5A9C,
@@ -836,7 +697,7 @@ mod win32 {
         if res > 32 {
             Ok(())
         } else {
-            Err(format!("外部 URL の起動に失敗しました (code={res})"))
+            Err(format!("Failed to launch external URL (code={res})"))
         }
     }
 }
@@ -1064,38 +925,13 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = url;
-        Err("外部 URL 起動はこの OS では未対応です".to_owned())
+        Err("Opening external URLs is not supported on this OS".to_owned())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn text_is_bounded_utf16_with_one_terminator() {
-        assert!(encode_tooltip_text(" \n\u{2028}").is_none());
-        let units = encode_tooltip_text("A\0\u{202e}\n界").unwrap();
-        assert_eq!(
-            units,
-            "A�� 界".encode_utf16().chain([0]).collect::<Vec<_>>()
-        );
-        let many = encode_tooltip_text(&("😀".repeat(MAX_TEXT_CHARS) + "X")).unwrap();
-        assert_eq!(many.len(), 2 * MAX_TEXT_CHARS + 1);
-        assert_eq!(many.last(), Some(&0));
-    }
-
-    #[test]
-    fn tracking_coordinates_must_fit_signed_words() {
-        assert!(
-            tooltip_tracking_position(i32::from(i16::MAX) - 12, i32::from(i16::MIN) - 20, 1.0)
-                .is_some()
-        );
-        assert!(tooltip_tracking_position(i32::from(i16::MAX) - 11, 0, 1.0).is_none());
-        assert!(tooltip_tracking_position(0, i32::from(i16::MIN) - 21, 1.0).is_none());
-        assert!(tooltip_tracking_position(0, 0, f64::NAN).is_none());
-        assert!(tooltip_tracking_position(i32::MAX, 0, 8.0).is_none());
-    }
 
     #[test]
     fn wide_encoding_strips_interior_nuls_and_terminates() {

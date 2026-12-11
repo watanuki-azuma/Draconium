@@ -33,12 +33,32 @@ const TOKEN_PLACEHOLDER: &str = "__DN_SESSION_TOKEN__";
 /// Validated loopback development server origin (`--dev-url http://127.0.0.1:5173`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevOrigin {
-    pub host: String,
-    pub port: u16,
-    pub initial_url: String,
+    host: String,
+    port: u16,
+    initial_url: String,
 }
 
 impl DevOrigin {
+    /// Returns the validated scheme (always `"http"`).
+    pub fn scheme(&self) -> &str {
+        "http"
+    }
+
+    /// Returns the validated loopback host (`127.0.0.1`, `localhost`, or `[::1]`).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Returns the validated non-zero port number.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Returns the full normalized HTTP URL for this development origin.
+    pub fn initial_url(&self) -> &str {
+        &self.initial_url
+    }
+
     /// Parse and validate a loopback HTTP development server URL.
     ///
     /// Only `http://127.0.0.1:<port>[/...]`, `http://localhost:<port>[/...]`,
@@ -53,29 +73,29 @@ impl DevOrigin {
                 .chars()
                 .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\' || ch == '@')
         {
-            return Err("不正な --dev-url 指定です".to_owned());
+            return Err("Invalid --dev-url specification".to_owned());
         }
         let Some((scheme, rest)) = trimmed.split_once("://") else {
-            return Err("--dev-url は http://<host>:<port> 形式で指定してください".to_owned());
+            return Err("--dev-url must be specified as http://<host>:<port>".to_owned());
         };
         if !scheme.eq_ignore_ascii_case("http") {
-            return Err("--dev-url は http:// スキームのみ対応しています".to_owned());
+            return Err("--dev-url only supports the http:// scheme".to_owned());
         }
         let (authority, path_part) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
         };
         if authority.is_empty() || authority.contains(['?', '#']) {
-            return Err("--dev-url のホストまたはポートが不正です".to_owned());
+            return Err("Invalid host or port in --dev-url".to_owned());
         }
         let (host_raw, port_raw) = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
             let Some(port_str) = after_bracket.strip_prefix(':') else {
-                return Err("--dev-url には明示的なポート番号が必要です".to_owned());
+                return Err("--dev-url requires an explicit port number".to_owned());
             };
             ("[::1]", port_str)
         } else {
             let Some((h, p)) = authority.rsplit_once(':') else {
-                return Err("--dev-url には明示的なポート番号が必要です".to_owned());
+                return Err("--dev-url requires an explicit port number".to_owned());
             };
             (h, p)
         };
@@ -87,14 +107,14 @@ impl DevOrigin {
             "[::1]".to_owned()
         } else {
             return Err(format!(
-                "--dev-url はループバック (127.0.0.1 / localhost / [::1]) のみ許可されています: {host_raw}"
+                "--dev-url only allows loopback hosts (127.0.0.1 / localhost / [::1]): {host_raw}"
             ));
         };
         let port: u16 = port_raw
             .parse()
-            .map_err(|_| format!("--dev-url のポート番号が不正です: {port_raw}"))?;
+            .map_err(|_| format!("Invalid --dev-url port number: {port_raw}"))?;
         if port == 0 {
-            return Err("--dev-url のポート番号に 0 は指定できません".to_owned());
+            return Err("--dev-url port number must not be 0".to_owned());
         }
         let initial_url = format!("http://{host}:{port}{path_part}");
         Ok(Self {
@@ -461,33 +481,28 @@ fn fill_os_random(bytes: &mut [u8]) -> bool {
     source.read_exact(bytes).is_ok()
 }
 
+#[cfg(all(target_os = "windows", not(test)))]
+use crate::win32_ffi;
+#[cfg(all(target_os = "windows", test))]
+#[allow(dead_code)]
+#[path = "win32_ffi.rs"]
+mod win32_ffi;
+
 /// Fill `bytes` from the operating system's cryptographic entropy source
 /// (`BCryptGenRandom` with the system-preferred RNG).
 #[cfg(windows)]
 fn fill_os_random(bytes: &mut [u8]) -> bool {
-    #[link(name = "bcrypt")]
-    unsafe extern "system" {
-        fn BCryptGenRandom(
-            h_algorithm: *mut std::ffi::c_void,
-            pb_buffer: *mut u8,
-            cb_buffer: u32,
-            dw_flags: u32,
-        ) -> i32;
-    }
-    /// `BCRYPT_USE_SYSTEM_PREFERRED_RNG`: use the system-preferred RNG
-    /// without opening an algorithm handle first.
-    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     let Ok(len) = u32::try_from(bytes.len()) else {
         return false;
     };
     // SAFETY: `bytes` is a valid writable buffer of `len` bytes and the
     // system-preferred RNG needs no algorithm handle.
     let status = unsafe {
-        BCryptGenRandom(
+        win32_ffi::BCryptGenRandom(
             std::ptr::null_mut(),
             bytes.as_mut_ptr(),
             len,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            win32_ffi::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         )
     };
     status == 0
@@ -629,36 +644,40 @@ pub fn parse_window_command(command: &str) -> Option<WindowCommand> {
 pub fn classify_command<'a>(raw_message: &'a str, session_token: &str) -> BridgeCommand<'a> {
     if let Some(rest) = raw_message.strip_prefix(TOKEN_COMMAND_PREFIX) {
         let Some((token, inner)) = rest.split_once(':') else {
-            return BridgeCommand::Rejected("不正なブリッジ認証形式です".to_owned());
+            return BridgeCommand::Rejected("Invalid bridge authentication format".to_owned());
         };
         if !constant_time_eq(token, session_token) {
-            return BridgeCommand::Rejected("ブリッジ認証トークンが一致しません".to_owned());
+            return BridgeCommand::Rejected("Bridge authentication token mismatch".to_owned());
         }
         if let Some(win_async) = inner.strip_prefix(WINDOW_ASYNC_PREFIX) {
             let Some((id_str, cmd_name)) = win_async.split_once(':') else {
                 return BridgeCommand::Rejected(
-                    "不正な非同期ウィンドウコマンド形式です".to_owned(),
+                    "Invalid asynchronous window command format".to_owned(),
                 );
             };
             let Some(call_id) = AsyncCallId::parse(id_str) else {
-                return BridgeCommand::Rejected("非同期 call_id が不正です".to_owned());
+                return BridgeCommand::Rejected("Invalid asynchronous call_id".to_owned());
             };
             return match parse_window_command_name(cmd_name) {
                 Some(command) => BridgeCommand::WindowAsync { call_id, command },
-                None => {
-                    BridgeCommand::Rejected(format!("未対応の非同期ウィンドウコマンド: {cmd_name}"))
-                }
+                None => BridgeCommand::Rejected(format!(
+                    "Unsupported asynchronous window command: {cmd_name}"
+                )),
             };
         }
         if let Some(app_async) = inner.strip_prefix(APP_ASYNC_PREFIX) {
             let Some((id_str, app_cmd)) = app_async.split_once(':') else {
-                return BridgeCommand::Rejected("不正な非同期アプリコマンド形式です".to_owned());
+                return BridgeCommand::Rejected(
+                    "Invalid asynchronous app command format".to_owned(),
+                );
             };
             let Some(call_id) = AsyncCallId::parse(id_str) else {
-                return BridgeCommand::Rejected("非同期 call_id が不正です".to_owned());
+                return BridgeCommand::Rejected("Invalid asynchronous call_id".to_owned());
             };
             if app_cmd.is_empty() || app_cmd.starts_with("dn-") {
-                return BridgeCommand::Rejected("不正な非同期アプリコマンド指定です".to_owned());
+                return BridgeCommand::Rejected(
+                    "Invalid asynchronous app command specification".to_owned(),
+                );
             }
             return BridgeCommand::AppAsync {
                 call_id,
@@ -667,7 +686,7 @@ pub fn classify_command<'a>(raw_message: &'a str, session_token: &str) -> Bridge
         }
         return match parse_window_command(inner) {
             Some(cmd) => BridgeCommand::Window(cmd),
-            None => BridgeCommand::Rejected(format!("未対応のウィンドウコマンド: {inner}")),
+            None => BridgeCommand::Rejected(format!("Unsupported window command: {inner}")),
         };
     }
     if raw_message.starts_with(WINDOW_COMMAND_PREFIX)
@@ -675,8 +694,7 @@ pub fn classify_command<'a>(raw_message: &'a str, session_token: &str) -> Bridge
         || raw_message.starts_with(APP_ASYNC_PREFIX)
     {
         return BridgeCommand::Rejected(
-            "未認証の特権コマンドは拒否されました（window.Draconium API を使用してください）"
-                .to_owned(),
+            "Unauthenticated privileged command rejected (use the window.Draconium API)".to_owned(),
         );
     }
     BridgeCommand::App(raw_message)
@@ -1326,7 +1344,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
     if (typeof raw !== "string") return { ok: false, error: "cancelled" };
     if (raw.startsWith("ok:")) return { ok: true, data: raw.slice(3) };
     if (raw.startsWith("err:")) return { ok: false, error: raw.slice(4) };
-    return { ok: false, error: "ホスト応答なし" };
+    return { ok: false, error: "No host response" };
   }
 
   function parseJsonReply(reply) {
@@ -1334,14 +1352,14 @@ pub const PRELOAD_SCRIPT: &str = r#"
     try {
       return { ok: true, data: JSON.parse(reply.data) };
     } catch (error) {
-      return { ok: false, error: "JSON 応答の解析に失敗しました" };
+      return { ok: false, error: "Failed to parse JSON response" };
     }
   }
 
   function callApp(command, payload) {
     const cmd = String(command);
     if (cmd.startsWith("dn-")) {
-      return { ok: false, error: "特権コマンドは window.Draconium API 経由で呼んでください" };
+      return { ok: false, error: "Privileged commands must be called via the window.Draconium API" };
     }
     return parseReply(nativePrompt(cmd, payload == null ? "" : String(payload)));
   }
@@ -1354,7 +1372,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
   function callAppAsync(command, payload) {
     const cmd = String(command);
     if (cmd.startsWith("dn-")) {
-      return Promise.resolve({ ok: false, error: "特権コマンドは window.Draconium API 経由で呼んでください" });
+      return Promise.resolve({ ok: false, error: "Privileged commands must be called via the window.Draconium API" });
     }
     return callAsync("dn-app-async:", cmd, payload, false);
   }
@@ -1365,7 +1383,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
 
   function callAsync(prefix, name, payload, parseJson) {
     if (nextAsyncId > 0x100000 || pendingAsync.size >= 32) {
-      return Promise.resolve({ ok: false, error: "非同期要求の回数上限に達しました" });
+      return Promise.resolve({ ok: false, error: "Async request limit reached" });
     }
     const callId = documentScope + "." + nextAsyncId++;
     return new Promise((resolve) => {
@@ -1375,7 +1393,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
       try {
         syncAck = parseReply(nativePrompt(tagged, payload == null ? "" : String(payload)));
       } catch (_) {
-        syncAck = { ok: false, error: "ホスト応答なし" };
+        syncAck = { ok: false, error: "No host response" };
       }
       if (!syncAck.ok) {
         pendingAsync.delete(callId);
@@ -1402,7 +1420,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
       try {
         entry.resolve({ ok: true, data: JSON.parse(payload) });
       } catch (_) {
-        entry.resolve({ ok: false, error: "JSON 応答の解析に失敗しました" });
+        entry.resolve({ ok: false, error: "Failed to parse JSON response" });
       }
     } else {
       entry.resolve({ ok: true, data: payload });
@@ -1885,7 +1903,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
         let dataBase64;
         if (isData) {
           const comma = href.indexOf(",");
-          if (comma < 0) throw new Error("不正な data URL です");
+          if (comma < 0) throw new Error("Invalid data URL");
           const meta = href.slice(5, comma);
           const body = decodeURIComponent(href.slice(comma + 1));
           dataBase64 = /;base64$/i.test(meta)
@@ -1893,7 +1911,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
             : bytesToBase64(new TextEncoder().encode(body));
         } else {
           const response = await fetch(href);
-          if (!response.ok) throw new Error("ダウンロードデータを取得できませんでした");
+          if (!response.ok) throw new Error("Failed to fetch download payload");
           dataBase64 = bytesToBase64(new Uint8Array(await response.arrayBuffer()));
         }
         reply = await callHostWindowAsync(
@@ -1905,7 +1923,7 @@ pub const PRELOAD_SCRIPT: &str = r#"
       const handled = listeners.get("download-finished")?.size > 0;
       dispatchFn("download-finished", { ...reply, suggestedName: suggested });
       if (!reply.ok && reply.error !== "cancelled" && !handled) {
-        window.alert("ダウンロードに失敗しました: " + reply.error);
+        window.alert("Download failed: " + reply.error);
       }
     }, true);
   }
@@ -2285,9 +2303,10 @@ mod tests {
     #[test]
     fn dev_origin_validation_and_scoped_navigation() {
         let dev = DevOrigin::parse("http://127.0.0.1:5173").unwrap();
-        assert_eq!(dev.host, "127.0.0.1");
-        assert_eq!(dev.port, 5173);
-        assert_eq!(dev.initial_url, "http://127.0.0.1:5173/");
+        assert_eq!(dev.scheme(), "http");
+        assert_eq!(dev.host(), "127.0.0.1");
+        assert_eq!(dev.port(), 5173);
+        assert_eq!(dev.initial_url(), "http://127.0.0.1:5173/");
         assert!(dev.matches_url("http://127.0.0.1:5173/workspace.html"));
         assert!(dev.matches_url("http://127.0.0.1:5173/assets/app.js?v=1"));
         assert!(!dev.matches_url("http://127.0.0.1:3000/workspace.html"));
@@ -2295,9 +2314,10 @@ mod tests {
         assert!(!dev.matches_url("https://127.0.0.1:5173/workspace.html"));
 
         let ipv6 = DevOrigin::parse("http://[::1]:3000/app").unwrap();
-        assert_eq!(ipv6.host, "[::1]");
-        assert_eq!(ipv6.port, 3000);
-        assert_eq!(ipv6.initial_url, "http://[::1]:3000/app");
+        assert_eq!(ipv6.scheme(), "http");
+        assert_eq!(ipv6.host(), "[::1]");
+        assert_eq!(ipv6.port(), 3000);
+        assert_eq!(ipv6.initial_url(), "http://[::1]:3000/app");
         assert!(ipv6.matches_url("http://[::1]:3000/index.html"));
 
         assert!(DevOrigin::parse("http://0.0.0.0:5173").is_err());
